@@ -106,6 +106,10 @@ def _tick() -> None:
     exits   = db.get_exit_requests()         # status = 'exit_requested'
     cancels = db.get_cancel_requests()       # status = 'cancel_requested'
 
+    # صفقات تالاريا المفتوحة (entry_type = 'TLR …') يديرها talaria_bot بقواعدها: وقف بإغلاق عائد أو
+    # خلف الذيل، وخروج عند الهدف الأول أو قبل نهاية الجلسة. الخروج والإلغاء اليدويان يبقيان هنا لكل الصفوف.
+    signals = [s for s in signals if not str(s.get("entry_type") or "").startswith("TLR ")]
+
     # الإلغاء اليدوي لا يحتاج سعر — نفّذه فوراً
     for c in cancels:
         try:

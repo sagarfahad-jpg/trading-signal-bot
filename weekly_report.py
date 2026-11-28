@@ -214,6 +214,14 @@ def send_weekly_report(token: str, chat_id: str):
         print("✅ تم إرسال التقرير الأسبوعي على Telegram")
     else:
         print("❌ فشل إرسال التقرير الأسبوعي")
+    # تالاريا: رسالة ثانية — جدول لكل حالة، والتمدد بعد الهدف وبعد الوقف (تحسب الخروج الزمني أيضاً)
+    try:
+        from talaria_report import weekly_block
+        extra = weekly_block(days=7)
+        if extra:
+            send(extra[:3900], token, chat_id)
+    except Exception as e:
+        print(f"  [weekly_report] talaria: {e}")
     return ok
 
 

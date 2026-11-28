@@ -19,6 +19,8 @@ import db
 import outcome_tracker
 import price_monitor
 import shadow_gate
+import talaria_bot
+import talaria_report
 
 LOG_FILE       = os.path.join(os.path.dirname(__file__), "signals_log.json")
 WATCHLIST_FILE = os.path.join(os.path.dirname(__file__), "watchlist.json")
@@ -336,9 +338,19 @@ def _send_daily_summary() -> None:
         today   = datetime.now(et).strftime("%Y-%m-%d")
         signals = db.get_all_signals(limit=300)
         today_s = [s for s in signals if str(s.get("created_at", ""))[:10] == today]
-        if not today_s:
+        # تالاريا: جدول لكل حالة + ما لم يُرسل (يُرسل حتى لو لم تخرج إشارة — دليل أن البوت يعمل)
+        extra = ""
+        if talaria_bot.active():
+            try:
+                extra = talaria_report.daily_block(today_s, today)
+            except Exception as e:
+                print(f"  [daily_summary] talaria: {e}")
+        if not today_s and not extra:
             return
-        send(_build_daily_summary(today_s, today), config.TELEGRAM_TOKEN, config.TELEGRAM_CHAT_ID)
+        text = _build_daily_summary(today_s, today) if today_s else f"📊 ملخص اليوم — {today}\nلا إشارات مرسلة اليوم."
+        if extra:
+            text += "\n" + extra
+        send(text, config.TELEGRAM_TOKEN, config.TELEGRAM_CHAT_ID)
         print("📊 أُرسل ملخص اليوم")
     except Exception as e:
         print(f"  [daily_summary] {e}")
@@ -476,6 +488,14 @@ def scan():
     global _daily_loss_halted_date
     if not is_market_open():
         print(f"[{datetime.now().strftime('%H:%M')}] السوق مغلق.")
+        return None
+
+    # ── الاستراتيجية (bot_config.strategy): المسح القديم يعمل فقط حين 'legacy' ──
+    # 'talaria': talaria_bot يمسح مع كل إغلاق 5 دقائق في خيطه. الصفقات القديمة المفتوحة تبقى عند
+    # price_monitor حتى تُغلق، ووضع الظل لا يُسجَّل له جديد لأن لا إشارة قديمة تخرج.
+    # 'unknown' (المفتاح لم يُقرأ بعد): لا نرسل إشارات قديمة على الظن — ننتظر القراءة.
+    if talaria_bot.strategy() != "legacy":
+        print(f"[{datetime.now().strftime('%H:%M')}] الاستراتيجية: {talaria_bot.strategy_name()} — المسح القديم متوقف.")
         return None
 
     # ── زر الإيقاف الرئيسي (من الواجهة) ───────────────────────────────────────
@@ -624,7 +644,12 @@ def _run_premarket_scan():
     today  = datetime.now(et).strftime("%Y-%m-%d")
     if today == _premarket_sent_date:
         return
+    strat = talaria_bot.strategy()
+    if strat == "unknown":
+        return   # المفتاح لم يُقرأ بعد — يُعاد في الدورة القادمة
     _premarket_sent_date = today
+    if strat != "legacy":
+        return   # مسح ما قبل السوق من الاستراتيجية القديمة (سكور ICT) — متوقف مع تالاريا
 
     vix       = get_vix()
     watchlist = _load_watchlist()
@@ -752,9 +777,14 @@ def _send_startup_ping():
     except Exception:
         sha = os.environ.get("RAILWAY_GIT_COMMIT_SHA", "")[:7] or "—"
     now = datetime.now(pytz.timezone(config.TIMEZONE)).strftime("%Y-%m-%d %H:%M ET")
+    try:
+        strat = talaria_bot.strategy_name()
+    except Exception:
+        strat = "—"
     msg = (
         "🔄 إعادة تشغيل البوت\n"
         f"  • النسخة : {sha}\n"
+        f"  • الاستراتيجية : {strat}\n"
         f"  • الوقت  : {now}"
     )
     try:
@@ -770,6 +800,7 @@ def main():
         print("❌ أضف TELEGRAM_CHAT_ID في .env"); return
 
     print("🤖 Trading Signal Bot  v3.0")
+    print(f"   الاستراتيجية: {talaria_bot.strategy_name()}")
     print(f"   الأصول    : {', '.join(_load_watchlist())}")
     print(f"   الفحص كل  : {config.SCAN_INTERVAL_MINUTES} دقيقة (تكيّفي حسب VIX)")
     print(f"   Dashboard  : streamlit run dashboard.py\n")
@@ -782,6 +813,7 @@ def main():
     threading.Thread(target=_premarket_loop,      daemon=True).start()
     price_monitor.start()
     shadow_gate.start()
+    talaria_bot.start()
     start_command_listener(scan_callback=scan)
 
     current_scan_interval = config.SCAN_INTERVAL_MINUTES

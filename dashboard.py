@@ -1597,6 +1597,10 @@ with tab5:
                     "stop": "❌ وقف", "stop_after_t1": "🔒 تعادل بعد T1",
                     "trailing_stop": "🪤 Trailing", "manual": "🚪 خروج يدوي",
                     "manual_cancel": "✖ إلغاء", "expired_no_entry": "⌛ انتهت",
+                    # تالاريا (entry_type = 'TLR …')
+                    "t1": "🎯 هدف ١ (تالاريا)", "hard_stop": "🛑 وقف الكوارث",
+                    "price_stop": "🛑 وقف خلف الذيل", "close_stop": "🛑 وقف بإغلاق عائد",
+                    "eod": "⏱ خروج نهاية الجلسة", "eod_missed": "⏱ جلسة سابقة",
                 }
                 _rc = decided["exit_reason"].map(lambda x: _reason_ar.get(x, x)).value_counts()
                 fig_rs = go.Figure(go.Pie(

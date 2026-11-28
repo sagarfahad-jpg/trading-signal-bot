@@ -58,6 +58,7 @@ def _cmd_help(token, chat_id, **_):
         "/status     — حالة البوت وإحصائيات اليوم\n"
         "/scan       — فحص فوري للأصول الآن\n"
         "/report     — تقرير الأداء (آخر 7 أيام)\n"
+        "/talaria    — مراجعة تالاريا: لكل حالة، وما بعد الهدف والوقف\n"
         "/watchlist  — قائمة الأصول المراقبة\n"
         "/help       — هذه القائمة\n\n"
         "📌 أرسل الأمر مباشرة هنا في الخاص."
@@ -65,7 +66,30 @@ def _cmd_help(token, chat_id, **_):
     _reply(token, chat_id, msg)
 
 
+def _talaria_status() -> str:
+    """حالة اليوم تحت تالاريا — من Supabase (signals_log.json المحلي لا يُكتب فيه مع تالاريا)."""
+    import pytz
+    import db
+    import talaria_bot
+    import talaria_report
+    today = datetime.now(pytz.timezone(config.TIMEZONE)).strftime("%Y-%m-%d")
+    sigs = [s for s in db.get_all_signals(limit=300) if str(s.get("created_at", ""))[:10] == today]
+    block = talaria_report.daily_block(sigs, today)
+    return (f"📡 حالة البوت — {today}\n"
+            f"─────────────────────\n"
+            f"✅ يعمل — الاستراتيجية: تالاريا\n"
+            f"📊 الرموز: {len(talaria_bot.symbols())} · مسح مع كل إغلاق 5 دقائق\n"
+            + (block if block else "لا حالات اليوم حتى الآن."))
+
+
 def _cmd_status(token, chat_id, **_):
+    try:
+        import talaria_bot
+        if talaria_bot.active():
+            _reply(token, chat_id, _talaria_status())
+            return
+    except Exception as exc:
+        print(f"  [cmd] status talaria: {exc}")
     log_file = os.path.join(os.path.dirname(__file__), "signals_log.json")
     today    = datetime.now().strftime("%Y-%m-%d")
     total_today = wins = losses = 0
@@ -107,9 +131,24 @@ def _cmd_status(token, chat_id, **_):
 
 
 def _cmd_scan(token, chat_id, scan_callback, **_):
+    try:
+        import talaria_bot
+        if talaria_bot.active():
+            _reply(token, chat_id, "🧭 الاستراتيجية الحالية تالاريا.\nالفحص تلقائي مع كل إغلاق شمعة 5 دقائق — لا فحص يدوي.")
+            return
+    except Exception:
+        pass
     _reply(token, chat_id, "🔍 بدأ الفحص الفوري...\nسيُرسَل كل إشارة وجدها مباشرة على القناة.")
     if scan_callback:
         threading.Thread(target=scan_callback, daemon=True).start()
+
+
+def _cmd_talaria(token, chat_id, **_):
+    """مراجعة تالاريا: لكل حالة، كامل/نصف، مؤشرات/أسهم، وما بعد الهدف والوقف."""
+    from talaria_report import review_text
+    text = review_text()
+    for i in range(0, len(text), 3900):          # حد رسالة Telegram 4096 حرفاً
+        _reply(token, chat_id, text[i:i + 3900])
 
 
 def _cmd_report(token, chat_id, **_):
@@ -151,6 +190,7 @@ COMMANDS = {
     "/status":    _cmd_status,
     "/scan":      _cmd_scan,
     "/report":    _cmd_report,
+    "/talaria":   _cmd_talaria,
     "/watchlist": _cmd_watchlist,
 }
 

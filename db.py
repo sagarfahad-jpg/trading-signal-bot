@@ -414,6 +414,29 @@ def get_config(key: str, default: str = "") -> str:
     return default
 
 
+def get_config_checked(key: str) -> tuple:
+    """
+    مثل get_config لكن يميّز «المفتاح غير موجود» عن «تعذّرت القراءة»:
+    (True, القيمة أو None إن لم يوجد المفتاح) · (False, None) إن فشل الطلب.
+    لمفاتيح لا يصح فيها الرجوع الصامت إلى الافتراضي عند انقطاع عابر (مثل strategy).
+    """
+    if not is_configured():
+        return True, None
+    try:
+        r = requests.get(
+            f"{_url()}/rest/v1/{CONFIG_TABLE}?key=eq.{key}&select=value",
+            headers=_headers(prefer=""),
+            timeout=5,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            return True, (str(data[0]["value"]) if data else None)
+        print(f"  [db] get_config_checked {key}: {r.status_code}")
+    except Exception as e:
+        print(f"  [db] get_config_checked {key}: {e}")
+    return False, None
+
+
 def archive_and_clear_signals() -> int:
     """يأرشف كل الإشارات إلى signals_archive ثم يمسحها. يُرجع عدد المؤرشف."""
     if not is_configured():
@@ -713,4 +736,149 @@ def get_all_signals(limit: int = 1000) -> List[Dict]:
             return r.json()
     except Exception as e:
         print(f"  [db] get_all_signals: {e}")
+    return []
+
+
+# ─── Talaria (استراتيجية تالاريا) ─────────────────────────────────────────────
+# جدول talaria_events (migrations/003_talaria.sql): صف لكل حالة من الحالات الست تظهر على
+# أي رمز — المرسَل منها وغير المرسَل. المفتاح الفريد (symbol, session_date, setup, direction)
+# هو مانع الازدواج عبر إعادة التشغيل وبين حاويتين لحظة النشر.
+
+TALARIA_EVENTS = "talaria_events"
+
+
+def talaria_ready() -> bool:
+    """هل جدول talaria_events موجود؟ (نُفِّذت الهجرة 003)."""
+    if not is_configured():
+        return False
+    try:
+        r = requests.get(
+            f"{_url()}/rest/v1/{TALARIA_EVENTS}?select=id&limit=1",
+            headers=_headers(prefer=""),
+            timeout=8,
+        )
+        return r.status_code in (200, 206)
+    except Exception as e:
+        print(f"  [db] talaria_ready: {e}")
+    return False
+
+
+def talaria_insert_event(payload: dict) -> tuple:
+    """
+    يسجّل حدثًا جديدًا. يُرجع (id, 'created') أو (None, 'duplicate') لو سُجّل من قبل
+    (409 على المفتاح الفريد) أو (None, 'error').
+    """
+    if not is_configured():
+        return None, "error"
+    try:
+        r = requests.post(
+            f"{_url()}/rest/v1/{TALARIA_EVENTS}",
+            headers=_headers(),
+            json=payload,
+            timeout=10,
+        )
+        if r.status_code in (200, 201):
+            d = r.json()
+            return (d[0]["id"] if d else None), "created"
+        if r.status_code == 409:
+            return None, "duplicate"
+        print(f"  [db] talaria_insert_event: {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        print(f"  [db] talaria_insert_event error: {e}")
+    return None, "error"
+
+
+def talaria_update_event(event_id: int, fields: dict,
+                         expect_state: Optional[str] = None) -> bool:
+    """يحدّث صف حدث. مع expect_state تُنفَّذ الكتابة فقط إن كانت الحالة الحالية تساويه (انتقال ذرّي)."""
+    if not is_configured() or not fields:
+        return False
+    payload = dict(fields)
+    payload["updated_at"] = _utc_now_iso()
+    url = f"{_url()}/rest/v1/{TALARIA_EVENTS}?id=eq.{event_id}"
+    if expect_state:
+        url += f"&state=eq.{expect_state}"
+    try:
+        r = requests.patch(url, headers=_headers(prefer="return=representation"),
+                           json=payload, timeout=10)
+        if r.status_code not in (200, 201):
+            print(f"  [db] talaria_update_event #{event_id}: {r.status_code} {r.text[:200]}")
+            return False
+        try:
+            return len(r.json()) > 0
+        except Exception:
+            return False
+    except Exception as e:
+        print(f"  [db] talaria_update_event error: {e}")
+    return False
+
+
+def talaria_get_events(session_date: Optional[str] = None, since_date: Optional[str] = None,
+                       states: Optional[List[str]] = None, settled: Optional[bool] = None,
+                       limit: int = 2000, signal_ids: Optional[List[int]] = None) -> List[Dict]:
+    """يجلب أحداث تالاريا: ليوم محدد أو منذ تاريخ، مع فلتر الحالة و/أو التسوية، أو بمعرّفات إشاراتها."""
+    if not is_configured():
+        return []
+    if signal_ids is not None and not signal_ids:
+        return []
+    url = f"{_url()}/rest/v1/{TALARIA_EVENTS}?select=*&order=id.asc&limit={limit}"
+    if session_date:
+        url += f"&session_date=eq.{session_date}"
+    if since_date:
+        url += f"&session_date=gte.{since_date}"
+    if states:
+        url += f"&state=in.({','.join(states)})"
+    if settled is not None:
+        url += f"&settled=is.{'true' if settled else 'false'}"
+    if signal_ids:
+        url += f"&signal_id=in.({','.join(str(int(i)) for i in signal_ids)})"
+    try:
+        r = requests.get(url, headers=_headers(prefer=""), timeout=10)
+        if r.status_code in (200, 206):
+            return r.json()
+        print(f"  [db] talaria_get_events: {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        print(f"  [db] talaria_get_events error: {e}")
+    return []
+
+
+def save_talaria_signal(payload: dict) -> Optional[int]:
+    """
+    يحفظ إشارة تالاريا في signals بأعمدته الموجودة فقط (لا تغيير على مخطط signals).
+    الدخول فوري عند إغلاق شمعة الزناد، فالصف يُحفظ entry_filled=True من أول لحظة.
+    """
+    if not is_configured():
+        return None
+    row = dict(payload)
+    row.setdefault("is_manual", False)
+    row.setdefault("entry_filled", True)
+    row.setdefault("entry_time", _utc_now_iso())
+    row.setdefault("status", "open")
+    try:
+        r = requests.post(f"{_url()}/rest/v1/{TABLE}", headers=_headers(), json=row, timeout=10)
+        if r.status_code in (200, 201):
+            d = r.json()
+            sig_id = d[0]["id"] if d else None
+            print(f"  [db] ✅ حُفظت إشارة تالاريا #{sig_id}")
+            return sig_id
+        print(f"  [db] save_talaria_signal: {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        print(f"  [db] save_talaria_signal error: {e}")
+    return None
+
+
+def get_signals_by_ids(ids: List[int]) -> List[Dict]:
+    """يجلب صفوف signals بمعرّفاتها (لمتابعة ما بعد الخروج)."""
+    if not is_configured() or not ids:
+        return []
+    try:
+        r = requests.get(
+            f"{_url()}/rest/v1/{TABLE}?id=in.({','.join(str(int(i)) for i in ids)})&select=*",
+            headers=_headers(prefer=""),
+            timeout=10,
+        )
+        if r.status_code in (200, 206):
+            return r.json()
+    except Exception as e:
+        print(f"  [db] get_signals_by_ids: {e}")
     return []
