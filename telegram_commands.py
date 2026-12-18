@@ -8,8 +8,12 @@ Telegram Command Listener — يستقبل أوامر من المستخدم مب
   /scan       — فحص فوري للأصول
   /report     — تقرير الأداء (آخر 7 أيام)
   /watchlist  — قائمة الأصول المراقبة حالياً
+  /myid       — رقمك ورقم هذي المحادثة (لضبط TELEGRAM_OWNER_ID و TELEGRAM_CHAT_ID)
 
 طريقة الاستخدام: أرسل الأمر مباشرة لبوت التيليغرام في الخاص.
+
+التفاعلات: يسجّل البوت تفاعل المالك فقط (TELEGRAM_OWNER_ID) على الرسائل في محادثة الإشارات
+— للبطاقة 006 في المختبر. لا يرد عليها ولا يغيّر شيئاً في الإرسال.
 """
 
 import requests
@@ -17,7 +21,7 @@ import threading
 import time
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 
 import config
 
@@ -28,7 +32,8 @@ def _get_updates(token: str, offset: int = 0, timeout: int = 20) -> list:
     try:
         r = requests.get(
             f"https://api.telegram.org/bot{token}/getUpdates",
-            params={"offset": offset, "timeout": timeout, "allowed_updates": ["message"]},
+            params={"offset": offset, "timeout": timeout,
+                    "allowed_updates": json.dumps(["message", "message_reaction"])},
             timeout=timeout + 5,
         )
         if r.status_code == 200:
@@ -60,6 +65,7 @@ def _cmd_help(token, chat_id, **_):
         "/report     — تقرير الأداء (آخر 7 أيام)\n"
         "/talaria    — مراجعة تالاريا: لكل حالة، وما بعد الهدف والوقف\n"
         "/watchlist  — قائمة الأصول المراقبة\n"
+        "/myid       — رقمك ورقم هذي المحادثة\n"
         "/help       — هذه القائمة\n\n"
         "📌 أرسل الأمر مباشرة هنا في الخاص."
     )
@@ -182,6 +188,63 @@ def _cmd_watchlist(token, chat_id, **_):
     _reply(token, chat_id, "\n".join(lines))
 
 
+def _cmd_myid(token, chat_id, msg=None, **_):
+    msg = msg or {}
+    uid = (msg.get("from") or {}).get("id")
+    ctype = (msg.get("chat") or {}).get("type", "?")
+    _reply(token, chat_id,
+           f"رقمك في تيليجرام: {uid}\n"
+           f"رقم هذي المحادثة: {chat_id} ({ctype})\n"
+           f"تسجيل التفاعلات يحتاج مجموعة (group/supergroup) والبوت فيها Admin — القناة تخفي هوية المتفاعل.")
+
+
+# ─── تفاعلات المالك (بطاقة المختبر 006) ──────────────────────────────────────
+
+_owner_warned = False
+
+
+def _emojis(reactions) -> list:
+    """قائمة الإيموجي العادية فقط من ReactionType[] (المخصّصة والمدفوعة تُسجَّل باسم نوعها)."""
+    out = []
+    for r in reactions or []:
+        t = (r or {}).get("type")
+        out.append(r.get("emoji", "") if t == "emoji" else f"<{t}>")
+    return out
+
+
+def handle_reaction(upd: dict) -> str:
+    """
+    يسجّل تغيّر تفاعل على رسالة إذا كان من المالك وفي محادثة الإشارات. يُرجع ما حدث:
+    'recorded' | 'duplicate' | 'error' | 'no_owner' | 'not_owner' | 'other_chat' | 'invalid'.
+    لا يرسل أي رسالة.
+    """
+    global _owner_warned
+    mr = upd.get("message_reaction") or {}
+    chat_id = (mr.get("chat") or {}).get("id")
+    if chat_id is None or mr.get("message_id") is None or mr.get("date") is None:
+        return "invalid"
+    owner = config.TELEGRAM_OWNER_ID
+    if not owner:
+        if not _owner_warned:
+            print("  [reaction] TELEGRAM_OWNER_ID غير مضبوط — التفاعلات لا تُسجَّل")
+            _owner_warned = True
+        return "no_owner"
+    user = mr.get("user") or {}
+    if str(user.get("id", "")) != owner:            # غير المالك، أو تفاعل مجهول (actor_chat): لا يُسجَّل
+        return "not_owner"
+    sig_chat = str(config.TELEGRAM_CHAT_ID).strip()
+    if sig_chat.lstrip("-").isdigit() and str(chat_id) != sig_chat:
+        return "other_chat"
+    when = datetime.fromtimestamp(int(mr["date"]), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    import db
+    return db.tg_record_reaction({
+        "update_id": int(upd["update_id"]),
+        "chat_id": int(chat_id), "message_id": int(mr["message_id"]), "user_id": int(user["id"]),
+        "new_emojis": _emojis(mr.get("new_reaction")), "old_emojis": _emojis(mr.get("old_reaction")),
+        "reacted_at": when,
+    }).replace("created", "recorded")
+
+
 # ─── Dispatcher ───────────────────────────────────────────────────────────────
 
 COMMANDS = {
@@ -192,6 +255,7 @@ COMMANDS = {
     "/report":    _cmd_report,
     "/talaria":   _cmd_talaria,
     "/watchlist": _cmd_watchlist,
+    "/myid":      _cmd_myid,
 }
 
 
@@ -214,6 +278,12 @@ def start_command_listener(scan_callback=None):
             updates = _get_updates(token, offset=offset)
             for upd in updates:
                 offset = upd["update_id"] + 1
+                if "message_reaction" in upd:
+                    try:
+                        print(f"  [reaction] {handle_reaction(upd)}")
+                    except Exception as exc:
+                        print(f"  [reaction] خطأ: {exc}")
+                    continue
                 msg = upd.get("message", {})
                 text = msg.get("text", "").strip()
                 chat_id = msg.get("chat", {}).get("id")
@@ -231,6 +301,7 @@ def start_command_listener(scan_callback=None):
                             token=token,
                             chat_id=chat_id,
                             scan_callback=scan_callback,
+                            msg=msg,
                         )
                     except Exception as exc:
                         print(f"  [cmd] خطأ في تنفيذ {cmd}: {exc}")
