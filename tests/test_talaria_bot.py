@@ -197,7 +197,7 @@ def test_new_setup_is_sent_saved_and_logged(env):
     (msg,) = env.sent
     assert "إشارة تالاريا — TSLA" in msg and "كول" in msg and "الحجم: كامل" in msg
     assert "الحالة 1 · 4.1" in msg and "IN·NORMAL·S1▲" in msg
-    assert "الدخول: 102.80 (إغلاق شمعة 09:50)" in msg
+    assert "الدخول: 102.80 (شمعة 09:45–09:50 ET)" in msg and "إغلاق شمعة" not in msg
     assert "إغلاق 5 دقائق عائد داخل الصندوق (تحت 102.50)" in msg and "وقف الكوارث" not in msg
     assert "R:R = 0.48  (المخاطرة محسوبة إلى 101.50، الضفة الثانية — مرجع لا وقف)" in msg
     assert "الهدف الأول: 103.50" in msg and "الهدف الثاني: 105.00" in msg
@@ -970,3 +970,17 @@ def test_open_talaria_trades_are_managed_to_the_end_after_switching_back(env, mo
     tb._drain_at = 0.0
     tb._drain()
     assert env.event_queries - queries == 1
+
+
+# ─── اسم شمعة الزناد في الرسالة (بدايتها–نهايتها كما في TradingView) ─────────────
+
+@pytest.mark.parametrize("setup,close,span", [
+    ("4.1", "09:50", "09:45–09:50 ET"),
+    ("3.1", "11:15", "11:10–11:15 ET"),
+    ("TRAP", "10:35", "10:30–10:35 ET"),
+    ("S2", "10:30", "10:15–10:30 ET"),     # قاضي مستويات الأمس إغلاق 15m
+    ("S3", "11:00", "10:45–11:00 ET"),
+])
+def test_bar_span_names_the_trigger_bar_by_start_and_end(setup, close, span):
+    e = T.Event("X", 1, et(f"{TODAY} {close}:00"), 1.0, 1.0, setup=setup)
+    assert tb._bar_span(e) == span
