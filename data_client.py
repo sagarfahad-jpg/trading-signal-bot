@@ -264,6 +264,71 @@ def get_bars_batch(symbols: list, interval: str = "5m", period: str = "2d") -> d
     return results
 
 
+# ─── SIP المتأخر (السوق الموحّد) ───────────────────────────────────────────────
+
+SIP_DELAY_MIN = 16      # الخطة المجانية: SIP التاريخي مسموح إذا عمره 15 دقيقة أو أكثر (+ دقيقة هامش)
+_INTERVAL_MIN = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60}
+
+
+def get_bars_sip(symbols: list, interval: str = "5m", period: str = "1d",
+                 delay_min: int = SIP_DELAY_MIN) -> dict[str, pd.DataFrame]:
+    """
+    شموع SIP (كل البورصات، مثل شارت TradingView) حتى «الآن − delay_min» فقط — مجانية بهذا التأخير.
+    قراءة بيانات سوق فقط. الشمعة اللي ما اكتملت قبل نهاية الطلب تنشال (ما نستخدم شمعة ناقصة).
+    أي فشل → {} والمستدعي يرجع لـ IEX مثل قبل. ما فيه رجوع لـ yfinance هنا.
+    """
+    if not (config.ALPACA_API_KEY and config.ALPACA_SECRET_KEY) or not symbols:
+        return {}
+    results: dict[str, pd.DataFrame] = {}
+    try:
+        from alpaca.data.requests import StockBarsRequest
+
+        days  = _PERIOD_DAYS.get(period, 30)
+        end   = datetime.now(pytz.UTC) - timedelta(minutes=delay_min)
+        start = end - timedelta(days=days + 3)
+        req = StockBarsRequest(
+            symbol_or_symbols=list(symbols),
+            timeframe=_to_timeframe(interval),
+            start=start,
+            end=end,
+            feed="sip",
+        )
+        df_all = _get_alpaca().get_stock_bars(req).df
+        if df_all is None or df_all.empty:
+            return {}
+        bar_len = pd.Timedelta(minutes=_INTERVAL_MIN.get(interval, 5))
+        end_et  = pd.Timestamp(end).tz_convert("America/New_York")
+        for sym in symbols:
+            try:
+                if isinstance(df_all.index, pd.MultiIndex):
+                    if sym not in df_all.index.get_level_values("symbol"):
+                        continue
+                    df = df_all.xs(sym, level="symbol").copy()
+                else:
+                    if len(symbols) != 1:
+                        continue
+                    df = df_all.copy()
+                if df.index.tz is None:
+                    df.index = df.index.tz_localize("UTC")
+                df.index = df.index.tz_convert("America/New_York")
+                df = df.rename(columns={
+                    "open": "Open", "high": "High",
+                    "low": "Low", "close": "Close", "volume": "Volume",
+                })
+                df = df[(df.index + bar_len) <= end_et]
+                cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df.columns]
+                if len(df):
+                    df = df[cols].sort_index()
+                    df.attrs["source"] = "alpaca_sip"
+                    results[sym] = df
+            except Exception:
+                pass
+    except Exception as exc:
+        print(f"  [alpaca sip] {exc}")
+        return {}
+    return results
+
+
 # ─── Options (Alpaca) ──────────────────────────────────────────────────────────
 
 _OPT_HEADERS = {
