@@ -758,7 +758,7 @@ def format_signal(sym: str, scan: T.SessionScan, e: T.Event, price: float, c: di
         f"{_day_line(scan)}"
         f"\n"
         f"⚙️ خطة التنفيذ:\n"
-        f"💠 الدخول: {p.entry:.2f} (إغلاق شمعة {e.time.strftime('%H:%M')})\n"
+        f"💠 الدخول: {p.entry:.2f} (شمعة {_bar_span(e)})\n"
         f"💠 الوقف: {_stop_text(p.stop_kind, p.stop_tf, p.stop_level, d, e.setup)}\n"
         + (f"🛡 وقف الكوارث: {p.hard_stop:.2f} (الجهة الثانية من الصندوق)\n"
            if (p.stop_kind == "close" and p.hard_touch) else "")
@@ -771,6 +771,14 @@ def format_signal(sym: str, scan: T.SessionScan, e: T.Event, price: float, c: di
         f"{'━' * 28}\n"
         f"تجربة قياس — للمراقبة فقط، ليست توصية شراء"
     )
+
+
+def _bar_span(e: T.Event) -> str:
+    """شمعة الزناد كما يسمّيها TradingView: بدايتها–نهايتها بتوقيت نيويورك.
+    e.time = إغلاق الشمعة. S2 وS3 قاضيهما إغلاق 15m، والباقي 5m. نص فقط: لا يغيّر الكشف ولا التوقيت."""
+    mins = T.JUDGE_MIN if e.setup in ("S2", "S3") else T.BAR_MIN
+    start = e.time - pd.Timedelta(minutes=mins)
+    return f"{start.strftime('%H:%M')}–{e.time.strftime('%H:%M')} ET"
 
 
 def _head(sig: dict, ev: Optional[dict]) -> str:
