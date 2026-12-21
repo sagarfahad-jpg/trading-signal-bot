@@ -424,7 +424,7 @@ def test_chunks_stay_under_telegram_limit():
 
 
 def test_delta_is_config_constant():
-    assert config.OPEN_CARDS_DELTA == 0.02 and oc.delta() == 0.02
+    assert config.OPEN_CARDS_DELTA == 0.0575 and oc.delta() == 0.0575   # مقاس على بيانات المختبر
 
 
 # ─── إعادة الـ SDK داخل المهلة الكلية (المستشار 2026-12-21) ──────────────────

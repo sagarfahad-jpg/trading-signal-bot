@@ -80,9 +80,9 @@ CAL_FILE       = os.path.join(os.path.dirname(os.path.abspath(__file__)), "big_n
 
 def delta() -> float:
     try:
-        return float(getattr(config, "OPEN_CARDS_DELTA", 0.02))
+        return float(getattr(config, "OPEN_CARDS_DELTA", 0.0575))
     except Exception:
-        return 0.02
+        return 0.0575
 
 
 def enabled() -> bool:
@@ -311,11 +311,7 @@ def day_text(ctx: T.DayContext) -> str:
 
 def edge_flags(prev: List[T.SessionSummary], day: dt.date, open_: float, ctx: T.DayContext,
                base: Optional[WeekBase], wk: Optional[WeekRead], d: float) -> List[str]:
-    """كل نداء شبكة في مسار البطاقات (أخبار Alpaca، آخر صفقة، الشموع، وقراءة bot_config) له مهلة صلبة NET_TIMEOUT_SEC: alpaca-py
-ما تحط مهلة للطلب، فطلب معلّق كان يوقف خيط البطاقات ويأخّر البطاقة أو يفوّتها. بعد المهلة الخطوة تكمل
-بدون هالمصدر (نفس مسار فشله). التجهيز اللي ما جاب ولا رمز يُعاد بعد دقيقة.
-
-«على الحد»: القراءة عند الافتتاح ± δ × المسطرة تختلف عن القراءة عند الافتتاح."""
+    """«على الحد»: القراءة عند الافتتاح ± δ × المسطرة تختلف عن القراءة عند الافتتاح."""
     out: List[str] = []
     if ctx is None or not ctx.has_y or d <= 0:
         return out
