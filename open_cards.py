@@ -24,7 +24,10 @@
 
 سطر الأسبوع = قسم WEEK في مؤشر v1.3 للأسهم وصناديق ETF (هناك من شمعة الأسبوع في TradingView، هنا من
 جلسات SIP العادية): قمة الأسبوع الماضي وقاعه وإغلاقه، افتتاح هذا الأسبوع، ومتوسط نطاق 14 أسبوعًا حتى
-الأسبوع الماضي. الجمعة = آخر جلسة من الأسبوع الماضي. لا نسب من الدرس أو تلميحات المؤشر: «ما انفحص».
+الأسبوع الماضي. الجمعة = آخر جلسة من الأسبوع الماضي. لا نسب من الدرس أو تلميحات المؤشر.
+العلامات حسب ما انفحص في المختبر: في أسابيع S1 و S2 أهدافها (GAP-50 و FRI-C، والحافة المكسورة في S2)
+«ما تجذب السعر (#25)» — البطاقة 010 ساقطة، والمستويات تبقى معروضة كمعلومة. البوصلة (▲PWH / ▼PWL)
+«ما انفحص» في كل أسبوع، وأسابيع S3 و S4 «ما انفحص» مثل ما هي.
 """
 
 from __future__ import annotations
@@ -70,6 +73,8 @@ WEEK_HIST_DAYS = 125            # ~17 أسبوعًا: 14 للمتوسط + الأ
 WEEK_N         = 14             # v1.3 i_wN
 W_S1_PCT       = 0.20           # v1.3 i_wS1 (%)
 W_GIANT        = 0.35           # v1.3 i_wGiant (× متوسط نطاق الأسبوع)
+TAG_UNTESTED   = "ما انفحص"
+TAG_TESTED_S12 = "ما تجذب السعر (#25)"   # البطاقة 010 (المختبر، 2026-12-21): أهداف S1/S2 ساقطة
 HEADS_PER_SYM  = 2
 CTX_PER_SYM    = 8
 CTX_SESSIONS   = 5
@@ -262,7 +267,12 @@ def week_text(w: WeekRead) -> str:
         parts.append("لا صفقة إغلاق فجوة")
     parts.append(f"▲PWH {w.wc_lvl:.2f}" if w.wc > 0 else f"▼PWL {w.wc_lvl:.2f}" if w.wc < 0
                  else "البوصلة على المنتصف")
-    parts.append("ما انفحص")
+    if w.shape in (1, 2):                          # البطاقة 010: أهداف S1/S2 انفحصت — البوصلة لا
+        targets = ([w.edge] if w.shape == 2 and w.edge else []) + ["GAP-50", "FRI-C"]
+        parts.append(f"{'/'.join(targets)} {TAG_TESTED_S12}")
+        parts.append(f"البوصلة {TAG_UNTESTED}")
+    else:
+        parts.append(TAG_UNTESTED)
     return "الأسبوع: " + " · ".join(parts)
 
 

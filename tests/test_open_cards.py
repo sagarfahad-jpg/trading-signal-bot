@@ -125,7 +125,29 @@ def test_week_text_has_no_percent_claims():
     b = oc.week_base(sessions(), TUE)
     txt = oc.week_text(oc.week_read(b, 101.6))
     assert txt == ("الأسبوع: S2 ▲0.59% (0.29×) · OUT▲→FRI-H 101.50 · GAP-50 101.30 · FRI-C 101.00 · "
-                   "▲PWH 101.50 · ما انفحص")
+                   "▲PWH 101.50 · FRI-H/GAP-50/FRI-C ما تجذب السعر (#25) · البوصلة ما انفحص")
+
+
+@pytest.mark.parametrize("wO, want", [
+    # S1 (0.297% ≥ 0.20، 0.15× < 0.35، داخل الجمعة): أهدافها GAP-50 و FRI-C بعلامة #25، والبوصلة ما انفحص
+    (101.3, "الأسبوع: S1 ▲0.30% (0.15×) · GAP-50 101.15 · FRI-C 101.00 · ▲PWH 101.50 · "
+            "GAP-50/FRI-C ما تجذب السعر (#25) · البوصلة ما انفحص"),
+    # S3 (0.198% < 0.20) و S4 (0.39× ≥ 0.35): بلا تغيير
+    (101.2, "الأسبوع: S3 ▲0.20% (0.10×) · GAP-50 101.10 · FRI-C 101.00 · W-OPEN 101.20 · ▲PWH 101.50 · ما انفحص"),
+    (101.8, "الأسبوع: S4 عملاقة ▲0.79% (0.39×) · OUT▲→FRI-H 101.50 · GAP-50 101.40 · FRI-C 101.00 · "
+            "لا صفقة إغلاق فجوة · ▲PWH 101.50 · ما انفحص"),
+])
+def test_week_text_tags_follow_card_010(wO, want):
+    b = oc.week_base(sessions(), TUE)
+    assert oc.week_text(oc.week_read(b, wO)) == want
+
+
+def test_week_text_s2_down_tags_broken_low_edge():
+    """S2 تحت: الحافة المكسورة FRI-L تدخل الأهداف المعلّمة. جمعة قاعها 100.80 (باليد)."""
+    b = oc.WeekBase(pwH=101.5, pwL=99.0, pwC=101.0, friH=101.5, friL=100.8, wAvg=28.5 / 14, fri=FRI)
+    assert oc.week_text(oc.week_read(b, 100.7)) == (
+        "الأسبوع: S2 ▼0.30% (0.15×) · OUT▼→FRI-L 100.80 · GAP-50 100.85 · FRI-C 101.00 · ▲PWH 101.50 · "
+        "FRI-L/GAP-50/FRI-C ما تجذب السعر (#25) · البوصلة ما انفحص")
 
 
 # ─── البطاقة قبل الافتتاح ─────────────────────────────────────────────────────
