@@ -150,6 +150,22 @@ def test_week_text_s2_down_tags_broken_low_edge():
         "FRI-L/GAP-50/FRI-C ما تجذب السعر (#25) · البوصلة ما انفحص")
 
 
+
+@pytest.mark.parametrize("o, gap, gdir, want", [
+    # فجوة صاعدة صغيرة: الملء تحت، T1 = 101.00 + 0.20/2 (باليد)
+    (101.2, 0.2, 1, "فجوة صغيرة ← صفقة ملء ▼: T1 نص الفجوة 101.10 · T2 إغلاق الأمس 101.00 · T1/T2 ما تجذب السعر (#26)"),
+    # فجوة نازلة صغيرة: الملء فوق، T1 = 101.00 − 0.20/2
+    (100.8, -0.2, -1, "فجوة صغيرة ← صفقة ملء ▲: T1 نص الفجوة 100.90 · T2 إغلاق الأمس 101.00 · T1/T2 ما تجذب السعر (#26)"),
+])
+def test_out_fill_method_line_tagged_by_card_011(o, gap, gdir, want):
+    ctx = T.DayContext(date=TUE, open=o, has_y=True, y_close=101.0, gap=gap, g_dir=gdir, day_type="OUT_FILL")
+    assert oc.method_text(ctx) == want
+
+
+def test_other_method_lines_untagged():
+    ctx = T.DayContext(date=TUE, open=101.5, has_y=True, y_close=101.0, gap=0.5, g_dir=1, day_type="OUT_MID")
+    assert oc.method_text(ctx) == "فجوة متوسطة ← لا صفقة فجوة، الصفقة كسر IB بنص الحجم"
+
 # ─── البطاقة قبل الافتتاح ─────────────────────────────────────────────────────
 
 NEWS = [
