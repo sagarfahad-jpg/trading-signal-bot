@@ -44,3 +44,10 @@ MARKET_OPEN_MINUTE = 35
 MARKET_CLOSE_HOUR = 15
 MARKET_CLOSE_MINUTE = 45
 TIMEZONE = "America/New_York"
+
+# بطاقات الافتتاح (open_cards.py) — معلومات فقط: 09:15 تقدير قبل الافتتاح · 09:31 الافتتاح · 09:52 تصحيح
+# OPEN_CARDS=0 في Railway يوقفها بلا نشر جديد. تقييم الأخبار يحتاج ANTHROPIC_API_KEY (بدونه البطاقة تُرسل بلا تقييم).
+OPEN_CARDS = os.getenv("OPEN_CARDS", "1")
+# δ لعلامة «على الحد» (× مسطرة 14 جلسة): الشريحة 95% من |افتتاح IEX 09:30 − افتتاح SIP 09:30| ÷ المسطرة،
+# تُقاس مرة على بيانات المختبر (IEX+SIP سنتين). 0.02 حتى يتم القياس.
+OPEN_CARDS_DELTA = 0.02
