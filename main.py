@@ -21,6 +21,7 @@ import price_monitor
 import shadow_gate
 import talaria_bot
 import talaria_report
+import open_cards
 
 LOG_FILE       = os.path.join(os.path.dirname(__file__), "signals_log.json")
 WATCHLIST_FILE = os.path.join(os.path.dirname(__file__), "watchlist.json")
@@ -814,6 +815,7 @@ def main():
     price_monitor.start()
     shadow_gate.start()
     talaria_bot.start()
+    open_cards.start()
     start_command_listener(scan_callback=scan)
 
     current_scan_interval = config.SCAN_INTERVAL_MINUTES

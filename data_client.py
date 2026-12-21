@@ -329,6 +329,118 @@ def get_bars_sip(symbols: list, interval: str = "5m", period: str = "1d",
     return results
 
 
+# ─── بطاقات الافتتاح: شموع بنافذة محددة · آخر صفقة بوقتها · الأخبار (قراءة بيانات سوق فقط) ──────
+
+def get_bars_range(symbols: list, interval: str, start: datetime, end: datetime,
+                   feed: str = "sip") -> dict[str, pd.DataFrame]:
+    """
+    شموع بين start و end لعدة رموز من مصدر واحد، بلا رجوع لـ yfinance. SIP: النهاية لا تتجاوز
+    «الآن − SIP_DELAY_MIN» (المسموح المجاني)، والشمعة اللي ما اكتملت قبل النهاية تنشال.
+    أي فشل → {}.
+    """
+    if not (config.ALPACA_API_KEY and config.ALPACA_SECRET_KEY) or not symbols:
+        return {}
+    start = pd.Timestamp(start).tz_convert("UTC") if pd.Timestamp(start).tzinfo else pd.Timestamp(start, tz="UTC")
+    end = pd.Timestamp(end).tz_convert("UTC") if pd.Timestamp(end).tzinfo else pd.Timestamp(end, tz="UTC")
+    if feed == "sip":
+        end = min(end, pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=SIP_DELAY_MIN))
+    if end <= start:
+        return {}
+    out: dict[str, pd.DataFrame] = {}
+    try:
+        from alpaca.data.requests import StockBarsRequest
+        req = StockBarsRequest(
+            symbol_or_symbols=list(symbols),
+            timeframe=_to_timeframe(interval),
+            start=start.to_pydatetime(),
+            end=end.to_pydatetime(),
+            feed=feed,
+        )
+        df_all = _get_alpaca().get_stock_bars(req).df
+        if df_all is None or df_all.empty:
+            return {}
+        bar_len = pd.Timedelta(minutes=_INTERVAL_MIN.get(interval, 5))
+        end_et = end.tz_convert("America/New_York")
+        for sym in symbols:
+            if isinstance(df_all.index, pd.MultiIndex):
+                if sym not in df_all.index.get_level_values("symbol"):
+                    continue
+                df = df_all.xs(sym, level="symbol").copy()
+            elif len(symbols) == 1:
+                df = df_all.copy()
+            else:
+                continue
+            if df.index.tz is None:
+                df.index = df.index.tz_localize("UTC")
+            df.index = df.index.tz_convert("America/New_York")
+            df = df.rename(columns={"open": "Open", "high": "High", "low": "Low",
+                                    "close": "Close", "volume": "Volume"})
+            if feed == "sip":
+                df = df[(df.index + bar_len) <= end_et]
+            cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df.columns]
+            if len(df):
+                df = df[cols].sort_index()
+                df.attrs["source"] = f"alpaca_{feed}"
+                out[sym] = df
+    except Exception as exc:
+        print(f"  [alpaca range {feed}] {exc}")
+        return {}
+    return out
+
+
+def get_latest_trades_ts(symbols: list) -> dict:
+    """آخر صفقة IEX لكل رمز مع وقتها: {sym: {"price", "timestamp"}} — بلا رجوع لـ yfinance."""
+    out: dict = {}
+    if not (config.ALPACA_API_KEY and config.ALPACA_SECRET_KEY) or not symbols:
+        return out
+    try:
+        from alpaca.data.requests import StockLatestTradeRequest
+        req = StockLatestTradeRequest(symbol_or_symbols=list(symbols), feed="iex")
+        resp = _get_alpaca().get_stock_latest_trade(req)
+        if isinstance(resp, dict):
+            for sym, trade in resp.items():
+                if trade is not None and getattr(trade, "price", 0):
+                    out[sym] = {"price": float(trade.price),
+                                "timestamp": getattr(trade, "timestamp", None)}
+    except Exception as exc:
+        print(f"  [alpaca latest ts] {exc}")
+    return out
+
+
+def get_news(symbols: list, start: datetime, end: datetime, limit: int = 200) -> list:
+    """
+    أخبار Alpaca (نقطة بيانات السوق /v1beta1/news — قراءة فقط) للرموز بين start و end، الأحدث أولًا.
+    يُرجع [{"id", "headline", "symbols", "created_at" (ET), "source"}]. أي فشل → [].
+    النصوص بيانات فقط — لا تُنفَّذ ولا تُتّبع.
+    """
+    if not (config.ALPACA_API_KEY and config.ALPACA_SECRET_KEY) or not symbols:
+        return []
+    try:
+        from alpaca.data.historical.news import NewsClient
+        from alpaca.data.requests import NewsRequest
+        client = NewsClient(config.ALPACA_API_KEY, config.ALPACA_SECRET_KEY, raw_data=True)
+        req = NewsRequest(symbols=",".join(symbols), start=start, end=end, sort="desc",
+                          limit=limit, include_content=False)
+        raw = client.get_news(req)
+        items = raw.get("news", []) if isinstance(raw, dict) else []
+        out = []
+        for it in items:
+            try:
+                out.append({
+                    "id": str(it.get("id")),
+                    "headline": str(it.get("headline") or "").strip(),
+                    "symbols": [str(s).upper() for s in (it.get("symbols") or [])],
+                    "created_at": pd.Timestamp(it.get("created_at")).tz_convert("America/New_York"),
+                    "source": str(it.get("source") or ""),
+                })
+            except Exception:
+                continue
+        return [n for n in out if n["headline"]]
+    except Exception as exc:
+        print(f"  [alpaca news] {exc}")
+        return []
+
+
 # ─── Options (Alpaca) ──────────────────────────────────────────────────────────
 
 _OPT_HEADERS = {
