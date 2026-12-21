@@ -425,3 +425,111 @@ def test_chunks_stay_under_telegram_limit():
 
 def test_delta_is_config_constant():
     assert config.OPEN_CARDS_DELTA == 0.02 and oc.delta() == 0.02
+
+
+# ─── إعادة الـ SDK داخل المهلة الكلية (المستشار 2026-12-21) ──────────────────
+
+def _api_ok(text):
+    return {"id": "msg_1", "type": "message", "role": "assistant", "model": NS.MODEL,
+            "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+
+def _api_err(kind):
+    return {"type": "error", "error": {"type": kind, "message": kind}}
+
+
+RAW_OK = json.dumps({"items": [{"id": "n1", "label": "محايد", "known": False, "reason": ""}]}, ensure_ascii=False)
+
+
+@pytest.fixture
+def api(monkeypatch):
+    """Anthropic API وهمي: ردود بالترتيب، ويسجّل كل طلب وصل فعلًا (بلا شبكة، والمفتاح وهمي)."""
+    httpx2 = pytest.importorskip("httpx2")
+    import anthropic._base_client as base
+    monkeypatch.setattr(base, "INITIAL_RETRY_DELAY", 0.01)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-not-a-key")
+    seen, plan = [], []
+
+    def handler(request):
+        seen.append({"t": time.monotonic(), "timeout": dict(request.extensions.get("timeout") or {}),
+                     "retry": request.headers.get("x-stainless-retry-count")})
+        code, body, headers = plan.pop(0)
+        return httpx2.Response(code, json=body, headers=headers)
+
+    transport = httpx2.MockTransport(handler)
+    real = NS._call
+    monkeypatch.setattr(NS, "_call", lambda k, t, d=None, attempts=None:
+                        real(k, t, d, transport=transport, attempts=attempts))
+    return seen, plan
+
+
+@pytest.mark.parametrize("first", [(529, "overloaded_error"), (429, "rate_limit_error"), (500, "api_error")])
+def test_sdk_retries_transient_then_ok(api, first):
+    seen, plan = api
+    plan += [(first[0], _api_err(first[1]), {}), (200, _api_ok(RAW_OK), {})]
+    r = NS.rate(ITEMS, {})
+    assert (r.ok, r.status, r.attempts) == (True, "ok", 2)
+    assert [s["retry"] for s in seen] == ["0", "1"]
+    assert all(0 < s["timeout"]["read"] <= NS.TIMEOUT_SEC for s in seen)   # كل محاولة من الباقي بس
+
+
+def test_sdk_gives_up_after_two_retries(api):
+    seen, plan = api
+    plan += [(529, _api_err("overloaded_error"), {})] * 3
+    r = NS.rate(ITEMS, {})
+    assert (r.ok, r.status, r.attempts, len(seen)) == (False, "error:OverloadedError", 3, 3)
+
+
+def test_sdk_no_retry_on_bad_request(api):
+    seen, plan = api
+    plan += [(400, _api_err("invalid_request_error"), {})]
+    r = NS.rate(ITEMS, {})
+    assert (r.ok, r.status, r.attempts, len(seen)) == (False, "error:BadRequestError", 1, 1)
+
+
+def test_retry_never_goes_out_after_the_budget(api):
+    """429 يطلب انتظار 1.2 ث والمهلة 2 ث: بعد الانتظار الباقي أقل من ثانية → ما يطلع طلب ثاني."""
+    seen, plan = api
+    plan += [(429, _api_err("rate_limit_error"), {"retry-after": "1.2"}), (200, _api_ok(RAW_OK), {})]
+    t0 = time.monotonic()
+    r = NS.rate(ITEMS, {}, timeout=2.0)
+    time.sleep(0.2)
+    assert (r.ok, r.status, r.attempts, len(seen)) == (False, "timeout", 1, 1)
+    assert time.monotonic() - t0 < 2.5
+
+
+# ─── مهلة صلبة لنداءات الشبكة في مسار البطاقات ───────────────────────────────
+
+def test_net_timeout_returns_none_fast(monkeypatch):
+    monkeypatch.setattr(oc, "NET_TIMEOUT_SEC", 0.2)
+    t0 = time.monotonic()
+    assert oc._net("hang", lambda: time.sleep(1.5) or {"x": 1}) is None
+    assert oc._net("boom", lambda: 1 / 0) is None
+    assert oc._net("ok", lambda a, b=0: a + b, 1, b=2) == 3
+    assert time.monotonic() - t0 < 1.0
+
+
+def test_hung_news_and_trades_do_not_block_cards(fakes, monkeypatch):
+    monkeypatch.setattr(oc, "NET_TIMEOUT_SEC", 0.2)
+    monkeypatch.setattr(oc.dc, "get_news", lambda *a, **k: time.sleep(1.5) or [])
+    monkeypatch.setattr(oc.dc, "get_latest_trades_ts", lambda *a, **k: time.sleep(1.5) or {})
+    t0 = time.monotonic()
+    steps = _run(["2027-01-19 09:10", "2027-01-19 09:13", "2027-01-19 09:15", "2027-01-19 09:31"])
+    assert steps == ["prep", "label", "pre", "post"] and len(fakes.sent) == 2
+    assert "AAA — لا سعر قبل الافتتاح" in fakes.sent[0]          # آخر صفقة علّقت وما فيه SIP 1m وهمي
+    assert fakes.sent[0].endswith("لا عناوين منذ إغلاق الأمس")
+    assert "AAA افتتاح 101.60 (IEX 09:30)" in fakes.sent[1]
+    assert time.monotonic() - t0 < 2.0
+
+
+def test_hung_history_retries_prep(fakes, monkeypatch):
+    monkeypatch.setattr(oc, "NET_TIMEOUT_SEC", 0.2)
+    real = fakes.bars
+    monkeypatch.setattr(oc.dc, "get_bars_range", lambda *a, **k: time.sleep(1.5) or {})
+    assert _run(["2027-01-19 09:10"]) == ["prep"]
+    assert not oc._state.prepared and oc._state.retry_at > time.time()
+    assert _run(["2027-01-19 09:10"]) == [None]                  # ينتظر دقيقة قبل المحاولة
+    monkeypatch.setattr(oc.dc, "get_bars_range", real)
+    oc._state.retry_at = 0.0
+    assert _run(["2027-01-19 09:11"]) == ["prep"] and oc._state.prepared and oc._state.prev

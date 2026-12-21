@@ -5,7 +5,10 @@
   • العناوين بيانات فقط: التعليمات تقول للنموذج يتجاهل أي أمر داخلها ويرجّع JSON بس.
   • التسميات المسموحة سبع فقط، وأي شي غيرها ما يُعرض. علامة «معروف» = متابعة لقصة معروفة قبل
     إغلاق الأمس (عناوين الجلسات الخمس السابقة تُمرَّر سياقًا لهالعلامة بس، بلا تقييم).
-  • مهلة صارمة 20 ثانية. أي فشل أو مخرج غير صالح أو مفتاح ناقص → البطاقة تُرسل في وقتها بلا تقييم.
+  • مهلة صارمة 20 ثانية للنداء كله. الـ SDK يعيد حتى مرتين على الأخطاء العابرة (429، 5xx ومنها 529
+    overloaded، انقطاع الاتصال) داخل نفس المهلة: كل محاولة تاخذ الباقي من الـ 20 ثانية بس، وما تطلع
+    محاولة جديدة لو الباقي أقل من ثانية.
+  • أي فشل أو مخرج غير صالح أو مفتاح ناقص → البطاقة تُرسل في وقتها بلا تقييم.
 
 التقييم للخبر نفسه — مو توقع لاتجاه السعر.
 """
@@ -15,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -24,6 +28,8 @@ TIMEOUT_SEC   = 20.0
 MAX_TOKENS    = 4096
 MAX_REASON_W  = 6
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+MAX_RETRIES   = 2               # إعادة الـ SDK: 429 · 5xx (منها 529 overloaded) · انقطاع — داخل نفس المهلة
+MIN_ATTEMPT_SEC = 1.0           # أقل من هذا باقي من المهلة → ما تطلع محاولة جديدة
 
 LABELS = (
     "إيجابي قوي", "إيجابي متوسط", "إيجابي ضعيف", "محايد",
@@ -93,6 +99,7 @@ class Result:
     status: str                                   # ok · no_key · no_headlines · timeout · error:… · invalid:…
     ratings: Dict[str, Rating] = field(default_factory=dict)
     dropped: List[str] = field(default_factory=list)   # ids بلا تسمية صالحة
+    attempts: int = 0                             # محاولات طلعت للـ API (1 + الإعادات)
 
 
 def _clean_reason(r) -> str:
@@ -140,19 +147,55 @@ def build_user_text(items: List[dict], context: Dict[str, List[str]]) -> str:
     return f"<headlines>\n{h}\n</headlines>\n<context>\n{c}\n</context>"
 
 
-def _call(api_key: str, user_text: str) -> str:
+_OUT_OF_TIME = None
+
+
+def _out_of_time_cls():
+    """خطأ «المهلة الكلية خلصت قبل محاولة جديدة». من نوع AnthropicError عشان الـ SDK ما يعيده."""
+    global _OUT_OF_TIME
+    if _OUT_OF_TIME is None:
+        import anthropic
+
+        class OutOfTime(anthropic.AnthropicError):
+            pass
+        _OUT_OF_TIME = OutOfTime
+    return _OUT_OF_TIME
+
+
+def _call(api_key: str, user_text: str, deadline: Optional[float] = None, transport=None,
+          attempts: Optional[List[float]] = None) -> str:
+    """نداء واحد مع حتى MAX_RETRIES إعادة من الـ SDK، كله قبل deadline (time.monotonic).
+    transport للاختبارات بس (httpx MockTransport). attempts: يتسجّل فيها وقت كل محاولة طلعت فعلًا."""
     import anthropic
-    client = anthropic.Anthropic(api_key=api_key, timeout=TIMEOUT_SEC, max_retries=0)
-    resp = client.beta.messages.create(
-        model=MODEL,
-        max_tokens=MAX_TOKENS,
-        betas=[FALLBACK_BETA],
-        fallbacks="default",
-        output_config={"effort": "low",
-                       "format": {"type": "json_schema", "schema": SCHEMA}},
-        system=SYSTEM,
-        messages=[{"role": "user", "content": user_text}],
-    )
+    deadline = time.monotonic() + TIMEOUT_SEC if deadline is None else deadline
+    out_of_time = _out_of_time_cls()
+
+    def guard(request):                          # قبل كل محاولة، منها الإعادات
+        left = deadline - time.monotonic()
+        if left < MIN_ATTEMPT_SEC:
+            raise out_of_time(f"budget {TIMEOUT_SEC:g}s spent before attempt")
+        request.extensions["timeout"] = {"connect": left, "read": left, "write": left, "pool": left}
+        if attempts is not None:
+            attempts.append(round(TIMEOUT_SEC - left, 3))
+
+    kw = {"event_hooks": {"request": [guard]}}
+    if transport is not None:
+        kw["transport"] = transport
+    client = anthropic.Anthropic(api_key=api_key, timeout=TIMEOUT_SEC, max_retries=MAX_RETRIES,
+                                 http_client=anthropic.DefaultHttpxClient(**kw))
+    try:
+        resp = client.beta.messages.create(
+            model=MODEL,
+            max_tokens=MAX_TOKENS,
+            betas=[FALLBACK_BETA],
+            fallbacks="default",
+            output_config={"effort": "low",
+                           "format": {"type": "json_schema", "schema": SCHEMA}},
+            system=SYSTEM,
+            messages=[{"role": "user", "content": user_text}],
+        )
+    finally:
+        client.close()
     if resp.stop_reason != "end_turn":
         raise RuntimeError(f"stop_reason={resp.stop_reason}")
     for b in resp.content:
@@ -163,22 +206,28 @@ def _call(api_key: str, user_text: str) -> str:
 
 def rate(items: List[dict], context: Dict[str, List[str]], call=None,
          timeout: float = TIMEOUT_SEC) -> Result:
-    """نداء واحد بمهلة صارمة. call للاختبارات (يستلم user_text ويرجّع نص JSON)."""
+    """نداء واحد بمهلة كلية صارمة (الإعادات داخلها). call للاختبارات (يستلم user_text ويرجّع نص JSON)."""
     if not items:
         return Result(True, "no_headlines")
     key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     if call is None and not key:
         return Result(False, "no_key")
     user_text = build_user_text(items, context)
-    fn = call or (lambda t: _call(key, t))
+    deadline = time.monotonic() + timeout
+    attempts: List[float] = []
+    fn = call or (lambda t: _call(key, t, deadline, attempts=attempts))
     ex = ThreadPoolExecutor(max_workers=1)
     fut = ex.submit(fn, user_text)
     try:
         raw = fut.result(timeout=timeout)
     except FutureTimeout:
-        return Result(False, "timeout")
+        return Result(False, "timeout", attempts=len(attempts))
     except Exception as e:                       # النص فقط — لا يحتوي المفتاح
-        return Result(False, f"error:{type(e).__name__}")
+        if _OUT_OF_TIME is not None and isinstance(e, _OUT_OF_TIME):
+            return Result(False, "timeout", attempts=len(attempts))
+        return Result(False, f"error:{type(e).__name__}", attempts=len(attempts))
     finally:
         ex.shutdown(wait=False)
-    return validate(raw, [it["id"] for it in items])
+    r = validate(raw, [it["id"] for it in items])
+    r.attempts = len(attempts)
+    return r

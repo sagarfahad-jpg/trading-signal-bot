@@ -15,6 +15,10 @@
   09:52 ET  تصحيح: لما تصير شمعة SIP 09:30 مسموحة (قاعدة الـ 16 دقيقة)، تُعاد القراءة على افتتاح SIP.
             رسالة قصيرة بالرموز اللي تغيّرت بس (قديم → جديد). ما تغيّر شي → لا رسالة. السجل للحالتين.
 
+كل نداء شبكة في مسار البطاقات (أخبار Alpaca، آخر صفقة، الشموع، وقراءة bot_config) له مهلة صلبة NET_TIMEOUT_SEC: alpaca-py
+ما تحط مهلة للطلب، فطلب معلّق كان يوقف خيط البطاقات ويأخّر البطاقة أو يفوّتها. بعد المهلة الخطوة تكمل
+بدون هالمصدر (نفس مسار فشله). التجهيز اللي ما جاب ولا رمز يُعاد بعد دقيقة.
+
 «على الحد»: القراءة (اليوم أو الأسبوع) عند الافتتاح ± δ × المسطرة تختلف عن القراءة عند الافتتاح.
 δ ثابت في config (OPEN_CARDS_DELTA).
 
@@ -33,6 +37,7 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -57,6 +62,7 @@ POST_LAST_MIN = 9 * 60 + 45
 FIX_MIN       = 9 * 60 + 52
 FIX_LAST_MIN  = 10 * 60 + 30
 POLL_SEC      = 15
+NET_TIMEOUT_SEC = 15.0          # مهلة صلبة لكل نداء شبكة (alpaca-py بلا مهلة طلب)
 
 IEX_FRESH_SEC  = 600
 HIST_DAYS      = 35             # ~24 جلسة: تكفي مسطرة 14 جلسة
@@ -305,7 +311,11 @@ def day_text(ctx: T.DayContext) -> str:
 
 def edge_flags(prev: List[T.SessionSummary], day: dt.date, open_: float, ctx: T.DayContext,
                base: Optional[WeekBase], wk: Optional[WeekRead], d: float) -> List[str]:
-    """«على الحد»: القراءة عند الافتتاح ± δ × المسطرة تختلف عن القراءة عند الافتتاح."""
+    """كل نداء شبكة في مسار البطاقات (أخبار Alpaca، آخر صفقة، الشموع، وقراءة bot_config) له مهلة صلبة NET_TIMEOUT_SEC: alpaca-py
+ما تحط مهلة للطلب، فطلب معلّق كان يوقف خيط البطاقات ويأخّر البطاقة أو يفوّتها. بعد المهلة الخطوة تكمل
+بدون هالمصدر (نفس مسار فشله). التجهيز اللي ما جاب ولا رمز يُعاد بعد دقيقة.
+
+«على الحد»: القراءة عند الافتتاح ± δ × المسطرة تختلف عن القراءة عند الافتتاح."""
     out: List[str] = []
     if ctx is None or not ctx.has_y or d <= 0:
         return out
@@ -384,6 +394,23 @@ def next_step(st: DayState, now: pd.Timestamp) -> Optional[str]:
 
 # ─── الخطوات ──────────────────────────────────────────────────────────────────
 
+def _net(name: str, fn, *args, **kw):
+    """نداء شبكة بمهلة صلبة. المهلة أو الخطأ → None (الخطوة تكمل بدون هالمصدر) + سطر في السجل.
+    الخيط المعلّق يبقى بالخلفية لين يرجع، لكن البطاقة ما تنتظره."""
+    ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="open_cards_net")
+    fut = ex.submit(fn, *args, **kw)
+    try:
+        return fut.result(timeout=NET_TIMEOUT_SEC)
+    except FutureTimeout:
+        print(f"  [open_cards] {name}: ما رد خلال {NET_TIMEOUT_SEC:g} ث — كمّلت بدونه")
+        return None
+    except Exception as e:
+        print(f"  [open_cards] {name}: {type(e).__name__}: {e}")
+        return None
+    finally:
+        ex.shutdown(wait=False)
+
+
 def _at(day: dt.date, h: int, m: int) -> pd.Timestamp:
     return pd.Timestamp(ET.localize(dt.datetime.combine(day, dt.time(h, m))))
 
@@ -400,7 +427,7 @@ def prepare(st: DayState, now: pd.Timestamp, syms: List[str]) -> None:
     st.first_week = first_session_of_week(day)
     end = _at(day, 4, 0)                                    # قبل ما قبل الافتتاح: جلسات مكتملة فقط
     start = end - pd.Timedelta(days=WEEK_HIST_DAYS if st.first_week else HIST_DAYS)
-    sip = dc.get_bars_range(st.syms, "5m", start, end, feed="sip") or {}
+    sip = _net("bars sip 5m", dc.get_bars_range, st.syms, "5m", start, end, feed="sip") or {}
     need_iex = []
     for s in st.syms:
         prev = _summaries(sip.get(s), day)
@@ -409,11 +436,13 @@ def prepare(st: DayState, now: pd.Timestamp, syms: List[str]) -> None:
         else:
             need_iex.append(s)
     if need_iex:
-        iex = dc.get_bars_range(need_iex, "5m", start, end, feed="iex") or {}
+        iex = _net("bars iex 5m", dc.get_bars_range, need_iex, "5m", start, end, feed="iex") or {}
         for s in need_iex:
             prev = _summaries(iex.get(s), day)
             if len(prev) >= T.MIN_AVG_N:
                 st.prev[s], st.feed[s] = prev, "iex"
+    if st.syms and not st.prev:                             # ولا رمز: المصدر ما رد → إعادة بعد دقيقة
+        raise RuntimeError("ما فيه تاريخ لأي رمز")
     if st.first_week:
         for s, prev in st.prev.items():
             b = week_base(prev, day)
@@ -430,10 +459,12 @@ def _fetch_news(st: DayState, now: pd.Timestamp) -> Dict[str, List[str]]:
     day = st.day
     pday = prev_session(day)
     close = _at(pday, 0, 0) + pd.Timedelta(minutes=T.session_end_min(pday))
-    news = dc.get_news(st.syms, close.to_pydatetime(), pd.Timestamp(now).to_pydatetime(), limit=200) or []
+    news = _net("news", dc.get_news, st.syms, close.to_pydatetime(), pd.Timestamp(now).to_pydatetime(),
+                limit=200) or []
     st.heads = pick_headlines(news, st.syms)
     ctx_start = _at(prev_session(day, CTX_SESSIONS), 0, 0)
-    old = dc.get_news(st.syms, ctx_start.to_pydatetime(), close.to_pydatetime(), limit=300) or []
+    old = _net("news context", dc.get_news, st.syms, ctx_start.to_pydatetime(), close.to_pydatetime(),
+               limit=300) or []
     context: Dict[str, List[str]] = {}
     for s in st.syms:
         context[s] = [_short(n["headline"], 160) for n in old if s in n.get("symbols", [])][:CTX_PER_SYM]
@@ -459,14 +490,14 @@ def label(st: DayState, now: pd.Timestamp) -> None:
     t0 = time.monotonic()
     st.rating = NS.rate(items, context)
     print(f"  [open_cards] labels {st.day}: {st.rating.status} · {len(st.rating.ratings)}/{len(items)}"
-          f" · {time.monotonic() - t0:.1f}s · "
+          f" · {time.monotonic() - t0:.1f}s · محاولات {st.rating.attempts} · "
           + json.dumps({k: [r.label, r.known, r.reason] for k, r in st.rating.ratings.items()},
                        ensure_ascii=False))
 
 
 def _pre_price(st: DayState, now: pd.Timestamp) -> Dict[str, Tuple[float, str]]:
     out: Dict[str, Tuple[float, str]] = {}
-    trades = dc.get_latest_trades_ts(st.syms) or {}
+    trades = _net("latest trades", dc.get_latest_trades_ts, st.syms) or {}
     for s in st.syms:
         t = trades.get(s)
         ts = pd.Timestamp(t["timestamp"]) if t and t.get("timestamp") is not None else None
@@ -477,7 +508,7 @@ def _pre_price(st: DayState, now: pd.Timestamp) -> Dict[str, Tuple[float, str]]:
                 out[s] = (float(t["price"]), f"IEX {ts.strftime('%H:%M')}")
     need = [s for s in st.syms if s not in out]
     if need:
-        sip = dc.get_bars_range(need, "1m", _at(st.day, 4, 0), now, feed="sip") or {}
+        sip = _net("bars sip 1m", dc.get_bars_range, need, "1m", _at(st.day, 4, 0), now, feed="sip") or {}
         for s in need:
             df = sip.get(s)
             if df is not None and len(df):
@@ -662,14 +693,14 @@ def do_pre(st: DayState, now: pd.Timestamp) -> None:
 def _iex_opens(st: DayState, now: pd.Timestamp) -> Dict[str, Tuple[float, str]]:
     out: Dict[str, Tuple[float, str]] = {}
     t930 = _at(st.day, 9, 30)
-    bars = dc.get_bars_range(st.syms, "1m", t930, now, feed="iex") or {}
+    bars = _net("bars iex 1m", dc.get_bars_range, st.syms, "1m", t930, now, feed="iex") or {}
     for s in st.syms:
         df = bars.get(s)
         if df is not None and len(df) and (df.index == t930).any():
             out[s] = (float(df.loc[df.index == t930, "Open"].iloc[0]), "IEX 09:30")
     need = [s for s in st.syms if s not in out]
     if need:
-        trades = dc.get_latest_trades_ts(need) or {}
+        trades = _net("latest trades", dc.get_latest_trades_ts, need) or {}
         for s in need:
             t = trades.get(s)
             if t and t.get("timestamp") is not None:
@@ -691,7 +722,8 @@ def do_post(st: DayState, now: pd.Timestamp) -> None:
 def do_fix(st: DayState, now: pd.Timestamp) -> None:
     st.fix_done = True
     t930 = _at(st.day, 9, 30)
-    sip = dc.get_bars_range(st.syms, "5m", t930, t930 + pd.Timedelta(minutes=5), feed="sip") or {}
+    sip = _net("bars sip 5m 09:30", dc.get_bars_range, st.syms, "5m", t930, t930 + pd.Timedelta(minutes=5),
+               feed="sip") or {}
     opens: Dict[str, float] = {}
     for s in st.syms:
         df = sip.get(s)
@@ -726,7 +758,10 @@ def tick(now: Optional[pd.Timestamp] = None, syms_fn=None) -> Optional[str]:
             import talaria_bot
             syms_fn = talaria_bot.symbols
         try:
-            prepare(_state, now, syms_fn())
+            syms = _net("symbols", syms_fn)                # bot_config من Supabase
+            if syms is None:
+                raise RuntimeError("قائمة الرموز ما وصلت")
+            prepare(_state, now, syms)
         except Exception as e:
             _state.retry_at = time.time() + 60
             print(f"  [open_cards] prep: {type(e).__name__}: {e}")
@@ -745,7 +780,7 @@ def _loop() -> None:
     import talaria_bot
     while True:
         try:
-            if enabled() and talaria_bot.active():
+            if enabled() and _net("active", talaria_bot.active):
                 tick()
         except Exception as e:
             print(f"  [open_cards] {type(e).__name__}: {e}")
