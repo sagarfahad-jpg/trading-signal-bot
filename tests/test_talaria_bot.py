@@ -148,6 +148,7 @@ def env(monkeypatch):
 
     fake.today, fake.hist, fake.prices, fake.quote, fake.sent = {}, {}, {}, 1.20, []
     fake.one_min = {}
+    fake.sip, fake.sip_hist = {}, {}            # SIP المتأخر: فاضي = فشل → IEX كله (السلوك القديم)
 
     def get_bars(sym, interval="5m", period="2d"):
         if interval == "1m":
@@ -159,6 +160,12 @@ def env(monkeypatch):
 
     monkeypatch.setattr(dc, "get_bars", get_bars)
     monkeypatch.setattr(dc, "get_bars_batch", lambda syms, i="5m", p="1d": {s: get_bars(s, i, p) for s in syms})
+
+    def get_bars_sip(syms, interval="5m", period="1d", delay_min=dc.SIP_DELAY_MIN):
+        src = fake.sip_hist if period == tb.HISTORY_PERIOD else fake.sip
+        return {s: src[s] for s in syms if s in src}
+
+    monkeypatch.setattr(dc, "get_bars_sip", get_bars_sip)
     monkeypatch.setattr(dc, "get_latest_trade", lambda s: {"price": fake.prices[s]} if s in fake.prices else None)
     monkeypatch.setattr(dc, "get_latest_trades", lambda syms: {s: fake.prices[s] for s in syms if s in fake.prices})
     monkeypatch.setattr(dc, "get_option_price_by_contract", lambda *a, **k: fake.quote)
@@ -182,8 +189,11 @@ def env(monkeypatch):
     tb._last_settle = 10 ** 12          # لا تسوية تلقائية داخل _tick في الاختبارات
     tb._halt_notified_date = ""
     tb._last_warm = tb._drain_at = tb._tick_t0 = 0.0
-    for d in (tb._prev_cache, tb._mfe, tb._mae, tb._hi_px, tb._lo_px, tb._ev_cache, tb._ev_miss, tb._bar1_cache):
+    for d in (tb._prev_cache, tb._mfe, tb._mae, tb._hi_px, tb._lo_px, tb._ev_cache, tb._ev_miss, tb._bar1_cache,
+              tb._hist_feed, tb._prev_iex_cache):
         d.clear()
+    tb._sip_cache.update(boundary=None, frames={})
+    tb._iex_diff_logged.clear()
     tb._seen.clear()
     monkeypatch.setattr(tb.time, "sleep", lambda s: None)
     return fake
@@ -205,7 +215,7 @@ def test_new_setup_is_sent_saved_and_logged(env):
     (msg,) = env.sent
     assert "إشارة تالاريا — TSLA" in msg and "كول" in msg and "الحجم: كامل" in msg
     assert "الحالة 1 · 4.1" in msg and "IN·NORMAL·S1▲" in msg
-    assert "الدخول: 102.80 (إغلاق شمعة 09:50)" in msg
+    assert "الدخول: 102.80 (شمعة 09:45–09:50 ET)" in msg and "إغلاق شمعة" not in msg
     assert "إغلاق 5 دقائق عائد داخل الصندوق (تحت 102.50)" in msg and "وقف الكوارث" not in msg
     assert "R:R = 0.48  (المخاطرة محسوبة إلى 101.50، الضفة الثانية — مرجع لا وقف)" in msg
     assert "الهدف الأول: 103.50" in msg and "الهدف الثاني: 105.00" in msg
@@ -1015,3 +1025,137 @@ def test_no_ref_from_telegram_records_nothing(env, monkeypatch):
     run_scan(env, f"{TODAY} 09:50:25")
 
     assert len(env.sent) == 1 and len(env.signals) == 1 and env.refs == []
+
+
+# ─── اسم شمعة الزناد في الرسالة (بدايتها–نهايتها كما في TradingView) ─────────────
+
+@pytest.mark.parametrize("setup,close,span", [
+    ("4.1", "09:50", "09:45–09:50 ET"),
+    ("3.1", "11:15", "11:10–11:15 ET"),
+    ("TRAP", "10:35", "10:30–10:35 ET"),
+    ("S2", "10:30", "10:15–10:30 ET"),     # قاضي مستويات الأمس إغلاق 15m
+    ("S3", "11:00", "10:45–11:00 ET"),
+])
+def test_bar_span_names_the_trigger_bar_by_start_and_end(setup, close, span):
+    e = T.Event("X", 1, et(f"{TODAY} {close}:00"), 1.0, 1.0, setup=setup)
+    assert tb._bar_span(e) == span
+
+
+# ─── الصناديق من SIP (PR-B) ────────────────────────────────────────────────────
+# OR على IEX = 101.5–102.5. SIP أعرض (كل البورصات): قمة أول شمعة 103.0.
+OR_UP_SIP_WIDE = [[102.0, 103.0, 101.5, 102.2], [102.2, 102.4, 101.8, 102.0], [102.0, 102.3, 101.7, 102.1]]
+OR_UP_SIP_SAME = [[102.0, 102.6, 101.5, 102.2], [102.2, 102.4, 101.8, 102.0], [102.0, 102.3, 101.7, 102.1]]
+INSIDE = [[102.1, 102.4, 101.9, 102.2], [102.2, 102.4, 101.9, 102.3], [102.3, 102.4, 102.0, 102.3]]
+BREAK_1005 = [[102.3, 102.9, 102.2, 102.8]]            # شمعة 10:00–10:05: إغلاق 102.8
+
+
+def test_sip_box_drops_a_break_that_only_iex_sees(env, capsys):
+    env.today["TSLA"] = frame(OR_UP + INSIDE + BREAK_1005)
+    env.sip["TSLA"] = frame(OR_UP_SIP_WIDE + INSIDE + BREAK_1005)
+    env.prices["TSLA"] = 102.85
+    run_scan(env, f"{TODAY} 10:05:25")
+    assert env.sent == [] and not any(e["setup"] == "4.1" for e in env.events.values())
+    out = capsys.readouterr().out
+    assert "IEX وحده: TSLA 4.1 call" in out and "2026-09-10T14:05:00Z" in out
+    run_scan(env, f"{TODAY} 10:05:45")                   # نفس الحدّ: SIP ما ينجلب مرة ثانية، والسطر ما يتكرر
+    assert capsys.readouterr().out.count("IEX وحده") == 0
+
+
+def test_sip_box_keeps_a_real_break_and_logs_both_feeds(env):
+    env.today["TSLA"] = frame(OR_UP + INSIDE + BREAK_1005)
+    env.sip["TSLA"] = frame(OR_UP_SIP_SAME + INSIDE + BREAK_1005)
+    env.sip_hist["TSLA"] = history(lo=94.0, hi=106.0)
+    env.prices["TSLA"] = 102.85
+    run_scan(env, f"{TODAY} 10:05:25")
+    (msg,) = env.sent
+    assert "الدخول: 102.80 (شمعة 10:00–10:05 ET)" in msg
+    (ev,) = env.events.values()
+    n = ev["notes"]
+    assert (ev["state"], ev["setup"], ev["direction"]) == ("sent", "4.1", "call")
+    assert (n["box"], n["box_feed"], n["trigger_feed"], n["sip_delay_min"]) == ("or", "sip", "iex", 16)
+    assert n["feeds"] == {"or": "sip", "ib": None, "y": "sip"}
+    assert n["levels"]["or"] == [102.6, 101.5] and n["levels_iex"]["or"] == [102.5, 101.5]
+    assert n["levels"]["y"] == [106.0, 94.0] and n["levels_iex"]["y"] == [105.0, 95.0]
+    assert n["iex_only_same"] is True and n["iex_only_time"] == "2026-09-10T14:05:00Z"
+    assert ev["y_high"] == 106.0                              # مستويات الأمس من SIP
+
+
+def test_young_box_stays_on_iex(env):
+    env.today["TSLA"] = frame(OR_UP + BREAK_UP)
+    env.sip["TSLA"] = frame(OR_UP_SIP_WIDE + BREAK_UP)        # SIP موجود لكن الصندوق عمره أقل من 16 دقيقة
+    env.prices["TSLA"] = 102.85
+    run_scan(env, f"{TODAY} 09:50:25")
+    (ev,) = env.events.values()
+    assert ev["state"] == "sent" and ev["notes"]["box_feed"] == "iex" and ev["notes"]["levels"]["or"] == [102.5, 101.5]
+
+
+def test_sip_failure_falls_back_to_iex(env):
+    env.today["TSLA"] = frame(OR_UP + BREAK_UP)
+    env.prices["TSLA"] = 102.85
+    run_scan(env, f"{TODAY} 09:50:25")
+    (ev,) = env.events.values()
+    n = ev["notes"]
+    assert ev["state"] == "sent" and (n["box_feed"], n["feeds"]["y"], n["iex_only_same"]) == ("iex", "iex", True)
+    assert tb._hist_feed["TSLA"] == "iex"
+
+
+def test_break_revealed_late_by_sip_is_shadow_sip_late(env):
+    iex_0945 = [[102.1, 102.45, 102.0, 102.4]]                  # IEX: داخل الصندوق
+    sip_0945 = [[102.1, 102.8, 102.0, 102.7]]                   # SIP: إغلاق فوق 102.5 = كسر من 09:50
+    rest = [[102.4, 102.45, 102.1, 102.3], [102.3, 102.45, 102.1, 102.3],
+            [102.3, 102.45, 102.1, 102.35], [102.35, 102.45, 102.1, 102.3]]
+    env.today["TSLA"] = frame(OR_UP + iex_0945 + rest)
+    env.sip["TSLA"] = frame(OR_UP + sip_0945 + rest)
+    env.prices["TSLA"] = 102.3
+    run_scan(env, f"{TODAY} 10:10:25")
+    (ev,) = [e for e in env.events.values() if e["setup"] == "4.1"]
+    assert (ev["state"], ev["reason"], ev["trigger_ts"]) == ("shadow", "sip_late", "2026-09-10T13:50:00Z")
+    assert ev["notes"]["trigger_feed"] == "sip" and env.sent == []
+
+
+def _utc(t):
+    """alpaca-py يحوّل الوقت إلى UTC بدون منطقة — نرجّعه بمنطقة."""
+    t = pd.Timestamp(t)
+    return t.tz_localize("UTC") if t.tz is None else t.tz_convert("UTC")
+
+
+def test_get_bars_sip_reads_delayed_sip_and_drops_the_partial_bar(monkeypatch):
+    seen = {}
+
+    class Client:
+        def get_stock_bars(self, req):
+            seen["req"] = req
+            end = _utc(req.end)
+            t0 = end.floor("5min")
+            idx = pd.MultiIndex.from_tuples([("SPY", t0 - pd.Timedelta(minutes=10)),
+                                             ("SPY", t0 - pd.Timedelta(minutes=5)),
+                                             ("SPY", t0)],                        # تبدأ قبل النهاية وما اكتملت
+                                            names=["symbol", "timestamp"])
+            df = pd.DataFrame({"open": [1.0, 2, 3], "high": [1.5, 2.5, 3.5], "low": [0.5, 1.5, 2.5],
+                               "close": [1.2, 2.2, 3.2], "volume": [10, 20, 30]}, index=idx)
+            return type("Bars", (), {"df": df})()
+
+    monkeypatch.setattr(config, "ALPACA_API_KEY", "k")
+    monkeypatch.setattr(config, "ALPACA_SECRET_KEY", "s")
+    monkeypatch.setattr(dc, "_get_alpaca", lambda: Client())
+    before = pd.Timestamp.now(tz="UTC")
+    out = dc.get_bars_sip(["SPY"], "5m", "1d")
+    req = seen["req"]
+    assert str(getattr(req.feed, "value", req.feed)) == "sip"
+    assert _utc(req.end) <= before - pd.Timedelta(minutes=15)
+    df = out["SPY"]
+    assert list(df["Close"]) == [1.2, 2.2] and df.attrs["source"] == "alpaca_sip"
+    assert str(df.index.tz) == "America/New_York"
+
+
+def test_get_bars_sip_without_keys_or_on_error_returns_nothing(monkeypatch):
+    monkeypatch.setattr(config, "ALPACA_API_KEY", "")
+    assert dc.get_bars_sip(["SPY"]) == {}
+    monkeypatch.setattr(config, "ALPACA_API_KEY", "k")
+    monkeypatch.setattr(config, "ALPACA_SECRET_KEY", "s")
+
+    def boom():
+        raise RuntimeError("subscription does not permit querying recent SIP data")
+
+    monkeypatch.setattr(dc, "_get_alpaca", boom)
+    assert dc.get_bars_sip(["SPY"]) == {}

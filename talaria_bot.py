@@ -7,6 +7,10 @@ Talaria Bot — يربط محرك تالاريا (talaria.py) بالبوت: ال
 الدورة (خيط واحد، كل 20 ثانية):
   • عند كل حدّ 5 دقائق + مهلة: جلب شموع 5m المغلقة لكل الرموز، مسح الجلسة، وتسجيل كل حالة
     جديدة من الحالات الست في talaria_events (المفتاح الفريد يمنع الازدواج). ثم لكل حالة:
+      مصدر الشموع للمسح: SIP (كل البورصات) لكل شمعة عمرها 16 دقيقة أو أكثر — الصناديق ومستويات
+      الأمس ومدخلات نوع اليوم — و IEX لآخر الشموع (منها شمعة الزناد). IEX بورصة وحدة فذيولها
+      أقصر، فصناديقها أضيق من السوق (13 من 89 كسر مرسل ما كانت كسر على SIP). SIP يفشل → IEX كله
+      مثل قبل. مصدر كل حدث ومستوياته على المصدرين في notes. المراقبة والخروج والتسوية على IEX.
       تُرسَل إن وافقت القواعد → رسالة Telegram + صف في signals (entry_type = 'TLR <الحالة>')
       وإلا تبقى صامتة (state=shadow مع السبب) وتُقاس نتيجتها مثل المرسَلة.
   • كل دورة: الصفقات المفتوحة بسعر آخر صفقة — لمس الهدف الأول، ولمس الوقف حيث يضعه المنهج
@@ -81,6 +85,7 @@ REASON_AR = {
     "loss_limit": "حد الخسارة اليومي", "correlated": "رمز مرتبط أُرسل قبله", "open_signal": "صفقة مفتوحة على الرمز",
     "target_passed": "السعر تجاوز الهدف قبل الإرسال", "stop_passed": "السعر تجاوز الوقف قبل الإرسال",
     "contract_cost": "العقد أغلى من السقف", "no_price": "لا سعر لحظي", "send_failed": "فشل الإرسال",
+    "sip_late": "ظهرت بعد ما وصلت شموع SIP (IEX ما شافها وقتها)",
 }
 
 # ─── حالة الخيط (تخزين مؤقت — لا حقيقة في الذاكرة) ───────────────────────────
@@ -88,6 +93,10 @@ _last_boundary: Optional[pd.Timestamp] = None
 _cfg_cache: dict = {"ts": 0.0, "strategy": "unknown"}
 _ready_cache: dict = {"ts": 0.0, "ok": False}
 _prev_cache: Dict[str, Tuple[dt.date, List[T.SessionSummary]]] = {}
+_hist_feed: Dict[str, str] = {}                                     # مصدر مسطرة كل رمز اليوم: sip | iex
+_prev_iex_cache: Dict[str, Tuple[dt.date, List[T.SessionSummary]]] = {}   # مسطرة IEX للمقارنة فقط
+_sip_cache: dict = {"boundary": None, "frames": {}}                 # شموع SIP اليوم — جلبة وحدة لكل حدّ 5 دقائق
+_iex_diff_logged: set = set()                                       # (رمز، يوم، حالة، اتجاه) طُبع فرقها مع IEX
 _seen: set = set()                  # (symbol, date, setup, direction) عولجت في هذا التشغيل
 _ev_cache: Dict[int, dict] = {}     # حدث كل صفقة مفتوحة (خطتها ثابتة بعد الإرسال) — يُجلب مرة
 _ev_miss: Dict[int, float] = {}
@@ -298,22 +307,136 @@ def _fetch(syms: List[str], period: str) -> Dict[str, pd.DataFrame]:
     return out
 
 
+def _summaries(df: Optional[pd.DataFrame], today: dt.date) -> List[T.SessionSummary]:
+    if df is None or len(df) == 0:
+        return []
+    return [T.summarize(day, bars) for day, bars in T.split_sessions(df) if day < today]
+
+
+def _sip_bars(syms: List[str], period: str) -> Dict[str, pd.DataFrame]:
+    """SIP المتأخر (data_client.get_bars_sip). أي فشل → {} والمستدعي يرجع لـ IEX."""
+    try:
+        return dc.get_bars_sip(list(syms), "5m", period) or {}
+    except Exception as e:
+        print(f"  [talaria] sip: {e}")
+        return {}
+
+
 def _history(symbol: str, today: dt.date) -> List[T.SessionSummary]:
-    """ملخّص الجلسات المكتملة قبل اليوم (يُجلب مرة في اليوم لكل رمز)."""
+    """
+    ملخّص الجلسات المكتملة قبل اليوم (يُجلب مرة في اليوم لكل رمز): مستويات الأمس ومسطرة نوع اليوم.
+    من SIP أولًا (كلها أقدم من 15 دقيقة)، و IEX إن فشل SIP أو نقص.
+    """
     cached = _prev_cache.get(symbol)
     if cached and cached[0] == today:
         return cached[1]
     prev: List[T.SessionSummary] = []
+    feed = "sip"
     try:
-        df = dc.get_bars(symbol, "5m", HISTORY_PERIOD)
-        for day, bars in T.split_sessions(df):
-            if day < today:
-                prev.append(T.summarize(day, bars))
+        prev = _summaries(_sip_bars([symbol], HISTORY_PERIOD).get(symbol), today)
     except Exception as e:
-        print(f"  [talaria] history {symbol}: {e}")
+        print(f"  [talaria] history sip {symbol}: {e}")
+        prev = []
+    if len(prev) < T.MIN_AVG_N:
+        feed = "iex"
+        try:
+            prev = _summaries(dc.get_bars(symbol, "5m", HISTORY_PERIOD), today)
+        except Exception as e:
+            print(f"  [talaria] history {symbol}: {e}")
+            prev = []
     if len(prev) >= T.MIN_AVG_N:
         _prev_cache[symbol] = (today, prev)
+        _hist_feed[symbol] = feed
     return prev
+
+
+def _history_iex(symbol: str, today: dt.date) -> List[T.SessionSummary]:
+    """مسطرة IEX — للمقارنة «لو كان IEX وحده» فقط. لو المسطرة الأساسية IEX أصلًا، هي نفسها."""
+    if _hist_feed.get(symbol) != "sip":
+        return _history(symbol, today)
+    cached = _prev_iex_cache.get(symbol)
+    if cached and cached[0] == today:
+        return cached[1]
+    prev: List[T.SessionSummary] = []
+    try:
+        prev = _summaries(dc.get_bars(symbol, "5m", HISTORY_PERIOD), today)
+    except Exception as e:
+        print(f"  [talaria] history iex {symbol}: {e}")
+    if len(prev) >= T.MIN_AVG_N:
+        _prev_iex_cache[symbol] = (today, prev)
+    return prev
+
+
+def _fetch_sip(syms: List[str], now: pd.Timestamp) -> Dict[str, pd.DataFrame]:
+    """شموع SIP لليوم — جلبة وحدة لكل حدّ 5 دقائق (الشموع القديمة ما تتغيّر داخل الحدّ)."""
+    boundary = eg.floor_5m(now)
+    if _sip_cache["boundary"] != boundary:
+        _sip_cache.update(boundary=boundary, frames=_sip_bars(syms, TODAY_PERIOD))
+    return _sip_cache["frames"]
+
+
+def _merge_sip(iex: pd.DataFrame, sip: Optional[pd.DataFrame],
+               now: pd.Timestamp) -> Tuple[pd.DataFrame, pd.Series]:
+    """
+    شموع الجلسة للمسح: SIP لكل شمعة انتهت قبل «الآن − SIP_DELAY_MIN» وموجودة في SIP، و IEX لغيرها
+    (آخر الشموع، ومنها شمعة الزناد). يُرجع (الشموع، مصدر كل شمعة sip|iex). نفس شموع IEX بالعدد والوقت.
+    """
+    src = pd.Series("iex", index=iex.index, dtype=object)
+    if sip is None or len(sip) == 0 or len(iex) == 0:
+        return iex, src
+    cols = [c for c in ("Open", "High", "Low", "Close", "Volume") if c in iex.columns and c in sip.columns]
+    cut = now - pd.Timedelta(minutes=dc.SIP_DELAY_MIN)
+    s = sip.reindex(iex.index)
+    use = ((iex.index + pd.Timedelta(minutes=T.BAR_MIN)) <= cut) & \
+        s[["Open", "High", "Low", "Close"]].notna().all(axis=1).to_numpy()
+    if not use.any():
+        return iex, src
+    out = iex.copy()
+    out.loc[use, cols] = s.loc[use, cols].to_numpy()
+    src[use] = "sip"
+    return out, src
+
+
+_BOX = {"4.1": "or", "4.2": "or", "3.1": "ib", "TRAP": "ib", "S2": "y", "S3": "y"}
+
+
+def _feed_of(values) -> Optional[str]:
+    vals = set(values)
+    if not vals:
+        return None
+    return vals.pop() if len(vals) == 1 else "mixed"
+
+
+def _levels(scan: T.SessionScan) -> dict:
+    ctx = scan.ctx
+    has = ctx is not None and ctx.has_y
+    return {"or": [_num(scan.or_high), _num(scan.or_low)] if scan.or_done else None,
+            "ib": [_num(scan.ib_high), _num(scan.ib_low)] if scan.ib_done else None,
+            "y": [_num(ctx.y_high), _num(ctx.y_low)] if has else None}
+
+
+def _feed_note(sym: str, scan: T.SessionScan, e: T.Event, src: pd.Series,
+               scan_iex: Optional[T.SessionScan]) -> dict:
+    """
+    مصدر الحدث للقياس (notes): مصدر صندوقه (sip | iex | mixed)، ومصدر شمعة الزناد، والمستويات
+    المستخدمة، ومستويات IEX وحده، وهل IEX وحده كان يعطي نفس الحالة بنفس الشمعة.
+    """
+    rel = (src.index.hour * 60 + src.index.minute) - T.OPEN_MIN
+    feeds = {"or": _feed_of(src[rel < T.OR_MIN]) if scan.or_done else None,      # صندوق ما اكتمل = None
+             "ib": _feed_of(src[rel < T.IB_MIN]) if scan.ib_done else None,
+             "y": _hist_feed.get(sym, "iex")}
+    mins = T.JUDGE_MIN if e.setup in ("S2", "S3") else T.BAR_MIN
+    trig = src[(src.index >= e.time - pd.Timedelta(minutes=mins)) & (src.index < e.time)]
+    same, iex_time = True, _iso(e.time)
+    if scan_iex is not None:
+        twins = [x for x in T.tradeable(scan_iex) if x.setup == e.setup and x.direction == e.direction]
+        iex_time = _iso(twins[0].time) if twins else None
+        same = bool(twins) and twins[0].time == e.time
+    box = _BOX.get(e.setup, "or")
+    return {"box": box, "box_feed": feeds[box], "feeds": feeds, "trigger_feed": _feed_of(trig),
+            "sip_delay_min": dc.SIP_DELAY_MIN, "levels": _levels(scan),
+            "levels_iex": _levels(scan_iex) if scan_iex is not None else _levels(scan),
+            "iex_only_same": same, "iex_only_time": iex_time}
 
 
 def _warm(today: dt.date) -> None:
@@ -446,32 +569,60 @@ def _scan(now: pd.Timestamp, syms: List[str], frames: Dict[str, pd.DataFrame]) -
     today = now.date()
     for k in [k for k in _seen if k[1] != today]:
         _seen.discard(k)
-    found: List[Tuple[str, T.SessionScan, T.Event, pd.DataFrame]] = []
+    for k in [k for k in _iex_diff_logged if k[1] != today]:
+        _iex_diff_logged.discard(k)
+    found: List[Tuple[str, T.SessionScan, T.Event, pd.DataFrame, dict]] = []
+    sip_frames = _fetch_sip(syms, now)
     for sym in syms:
         df = frames.get(sym)
         if df is None:
             continue
         try:
-            bars = _session_bars(df, today, now)
+            bars = _session_bars(df, today, now)              # IEX: للعقد والإرسال كما كان
             if bars is None or len(bars) == 0:
                 continue
-            scan = T.scan_day(today, bars, _history(sym, today))
+            merged, src = _merge_sip(bars, sip_frames.get(sym), now)
+            hist = _history(sym, today)
+            scan = T.scan_day(today, merged, hist)
+            uses_sip = bool((src == "sip").any()) or _hist_feed.get(sym) == "sip"
+            scan_iex = T.scan_day(today, bars, _history_iex(sym, today)) if uses_sip else None
+            if scan_iex is not None:
+                _log_iex_only(sym, today, scan, scan_iex)
             for e in T.tradeable(scan):
                 if (sym, today, e.setup, e.direction) not in _seen:
-                    found.append((sym, scan, e, bars))
+                    note = {}
+                    try:
+                        note = _feed_note(sym, scan, e, src, scan_iex)
+                    except Exception as ex:
+                        print(f"  [talaria] feed note {sym}: {ex}")
+                    found.append((sym, scan, e, bars, note))
         except Exception as ex:
             print(f"  [talaria] scan {sym}: {ex}")
     # الكامل قبل النصف، ثم الأقدم — حتى يأخذ الأقوى مكانه في مجموعة الارتباط
     found.sort(key=lambda x: (0 if x[2].size == "full" else 1 if x[2].size == "half" else 2, x[2].time))
     sent_groups: set = set()
-    for sym, scan, e, bars in found:
+    for sym, scan, e, bars, note in found:
         try:
-            _handle(now, sym, scan, e, bars, df_source=str(frames[sym].attrs.get("source", "")), sent_groups=sent_groups)
+            _handle(now, sym, scan, e, bars, df_source=str(frames[sym].attrs.get("source", "")),
+                    sent_groups=sent_groups, notes=note)
         except Exception as ex:
             print(f"  [talaria] handle {sym} {e.setup}: {ex}")
 
 
-def _event_payload(sym: str, scan: T.SessionScan, e: T.Event, now: pd.Timestamp) -> dict:
+def _log_iex_only(sym: str, today: dt.date, scan: T.SessionScan, scan_iex: T.SessionScan) -> None:
+    """حالة يعطيها IEX وحده وما يعطيها المسح بصناديق SIP (كسر كاذب انشال) — سطر في السجل مرة وحدة."""
+    mine = {(e.setup, e.direction, e.time) for e in T.tradeable(scan)}
+    for e in T.tradeable(scan_iex):
+        key = (sym, today, e.setup, e.direction)
+        if (e.setup, e.direction, e.time) in mine or key in _iex_diff_logged:
+            continue
+        _iex_diff_logged.add(key)
+        print(f"  [talaria] IEX وحده: {sym} {e.setup} {_dir_txt(e.direction)} شمعة {_iso(e.time)} — "
+              f"ما طلعت بصناديق SIP")
+
+
+def _event_payload(sym: str, scan: T.SessionScan, e: T.Event, now: pd.Timestamp,
+                   notes: Optional[dict] = None) -> dict:
     ctx, p = scan.ctx, e.plan
     has = ctx is not None and ctx.has_y
     open_ts = e.time.normalize() + pd.Timedelta(minutes=T.OPEN_MIN)
@@ -496,6 +647,7 @@ def _event_payload(sym: str, scan: T.SessionScan, e: T.Event, now: pd.Timestamp)
         "t1": _num(p.t1), "t2": _num(p.t2), "unit": _num(p.unit), "reach": _num(p.reach),
         "rr_plan": _num(p.rr, 3),
         "detected_at": _iso(now),
+        "notes": notes or None,
     }
 
 
@@ -527,16 +679,18 @@ def _block_reason(now: pd.Timestamp, sym: str, e: T.Event, sent_groups: set) -> 
 
 
 def _handle(now: pd.Timestamp, sym: str, scan: T.SessionScan, e: T.Event, bars: pd.DataFrame,
-            df_source: str = "", sent_groups: Optional[set] = None) -> None:
+            df_source: str = "", sent_groups: Optional[set] = None, notes: Optional[dict] = None) -> None:
     sent_groups = sent_groups if sent_groups is not None else set()
     key = (sym, scan.date, e.setup, e.direction)
-    eid, status = db.talaria_insert_event(_event_payload(sym, scan, e, now))
+    eid, status = db.talaria_insert_event(_event_payload(sym, scan, e, now, notes))
     if status in ("created", "duplicate"):
         _seen.add(key)
     if status != "created" or not eid:
         return                                   # مسجّلة من قبل (أو فشل الكتابة: تُعاد في الدورة القادمة)
 
     reason = _block_reason(now, sym, e, sent_groups)
+    if reason == "stale" and (notes or {}).get("trigger_feed") in ("sip", "mixed"):
+        reason = "sip_late"                      # شمعة الزناد صارت SIP: الحالة انكشفت متأخرة، مو توقف البوت
     fields: dict = {}
     if reason is None:
         reason, fields = _send(now, sym, scan, e, bars, eid, df_source)
@@ -775,7 +929,7 @@ def format_signal(sym: str, scan: T.SessionScan, e: T.Event, price: float, c: di
         f"{_day_line(scan)}"
         f"\n"
         f"⚙️ خطة التنفيذ:\n"
-        f"💠 الدخول: {p.entry:.2f} (إغلاق شمعة {e.time.strftime('%H:%M')})\n"
+        f"💠 الدخول: {p.entry:.2f} (شمعة {_bar_span(e)})\n"
         f"💠 الوقف: {_stop_text(p.stop_kind, p.stop_tf, p.stop_level, d, e.setup)}\n"
         + (f"🛡 وقف الكوارث: {p.hard_stop:.2f} (الجهة الثانية من الصندوق)\n"
            if (p.stop_kind == "close" and p.hard_touch) else "")
@@ -788,6 +942,14 @@ def format_signal(sym: str, scan: T.SessionScan, e: T.Event, price: float, c: di
         f"{'━' * 28}\n"
         f"تجربة قياس — للمراقبة فقط، ليست توصية شراء"
     )
+
+
+def _bar_span(e: T.Event) -> str:
+    """شمعة الزناد كما يسمّيها TradingView: بدايتها–نهايتها بتوقيت نيويورك.
+    e.time = إغلاق الشمعة. S2 وS3 قاضيهما إغلاق 15m، والباقي 5m. نص فقط: لا يغيّر الكشف ولا التوقيت."""
+    mins = T.JUDGE_MIN if e.setup in ("S2", "S3") else T.BAR_MIN
+    start = e.time - pd.Timedelta(minutes=mins)
+    return f"{start.strftime('%H:%M')}–{e.time.strftime('%H:%M')} ET"
 
 
 def _head(sig: dict, ev: Optional[dict]) -> str:
