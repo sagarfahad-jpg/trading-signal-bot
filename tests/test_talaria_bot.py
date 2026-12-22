@@ -173,6 +173,14 @@ def env(monkeypatch):
                         lambda sym, d, px, is_scalp=False, score=0.0: ("20260910", 103.0, 1.20, 0.5, 30.0, -0.05))
     monkeypatch.setattr(analyzer, "get_vix", lambda: 17.5)
     monkeypatch.setattr(tb, "send", lambda text, token, chat: (fake.sent.append(text), True)[1])
+    fake.refs = []                                  # مراجع رسائل الإشارات المحفوظة (البطاقة 006)
+
+    def send_with_id(text, token, chat):
+        fake.sent.append(text)
+        return True, {"chat_id": -1001, "message_id": len(fake.sent), "date": 1789048225}
+
+    monkeypatch.setattr(tb, "send_with_id", send_with_id)
+    monkeypatch.setattr(db, "tg_record_signal_message", lambda payload: (fake.refs.append(payload), "created")[1])
 
     tb._last_boundary = None
     tb._cfg_cache.update(ts=0.0, strategy="unknown")
@@ -980,6 +988,43 @@ def test_open_talaria_trades_are_managed_to_the_end_after_switching_back(env, mo
     tb._drain_at = 0.0
     tb._drain()
     assert env.event_queries - queries == 1
+
+
+# ─── مرجع رسالة الإشارة (البطاقة 006: تفاعلات المالك) ───────────────────────────
+
+def test_signal_message_ref_is_recorded_after_send_and_save(env):
+    env.today["TSLA"] = frame(OR_UP + BREAK_UP)
+    env.prices["TSLA"] = 102.85
+    run_scan(env, f"{TODAY} 09:50:25")
+
+    (sig,) = env.signals.values()
+    (ev,) = env.events.values()
+    (ref,) = env.refs
+    assert ref == {"chat_id": -1001, "message_id": 1, "tg_date": "2026-09-10T13:50:25Z",
+                   "signal_id": sig["id"], "event_id": ev["id"], "symbol": "TSLA", "setup": "4.1"}
+
+
+def test_ref_failure_changes_nothing_in_the_signal(env, monkeypatch):
+    def boom(payload):
+        raise RuntimeError("tg_signal_messages غير موجود")
+    monkeypatch.setattr(db, "tg_record_signal_message", boom)
+    env.today["TSLA"] = frame(OR_UP + BREAK_UP)
+    env.prices["TSLA"] = 102.85
+    run_scan(env, f"{TODAY} 09:50:25")
+
+    assert len(env.sent) == 1
+    (sig,) = env.signals.values()
+    (ev,) = env.events.values()
+    assert ev["state"] == "sent" and ev["signal_id"] == sig["id"] and ev["reason"] is None
+
+
+def test_no_ref_from_telegram_records_nothing(env, monkeypatch):
+    monkeypatch.setattr(tb, "send_with_id", lambda text, token, chat: (env.sent.append(text), (True, None))[1])
+    env.today["TSLA"] = frame(OR_UP + BREAK_UP)
+    env.prices["TSLA"] = 102.85
+    run_scan(env, f"{TODAY} 09:50:25")
+
+    assert len(env.sent) == 1 and len(env.signals) == 1 and env.refs == []
 
 
 # ─── اسم شمعة الزناد في الرسالة (بدايتها–نهايتها كما في TradingView) ─────────────

@@ -882,3 +882,39 @@ def get_signals_by_ids(ids: List[int]) -> List[Dict]:
     except Exception as e:
         print(f"  [db] get_signals_by_ids: {e}")
     return []
+
+
+# ─── تفاعلات المالك على رسائل الإشارات (بطاقة المختبر 006) ────────────────────
+# جدولان جديدان (الهجرة 005). الكتابة فيهما لا تمس الإرسال ولا صف الإشارة:
+# أي فشل يُطبع ويُتجاهل.
+
+TG_SIGNAL_MESSAGES = "tg_signal_messages"
+TG_REACTIONS = "tg_reactions"
+
+
+def _insert_quiet(table: str, payload: dict, label: str, timeout: float = 8) -> str:
+    """إدراج بلا رد: 'created' أو 'duplicate' (409 على المفتاح الفريد) أو 'error'."""
+    if not is_configured():
+        return "error"
+    try:
+        r = requests.post(f"{_url()}/rest/v1/{table}", headers=_headers(prefer="return=minimal"),
+                          json=payload, timeout=timeout)
+        if r.status_code in (200, 201, 204):
+            return "created"
+        if r.status_code == 409:
+            return "duplicate"
+        print(f"  [db] {label}: {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        print(f"  [db] {label} error: {e}")
+    return "error"
+
+
+def tg_record_signal_message(payload: dict) -> str:
+    """يربط رسالة الإشارة في تيليجرام (chat_id, message_id) بالإشارة والحدث.
+    مهلة 3 ث: يُستدعى في مسار الفحص بعد الإرسال، فلا يؤخر إشارة تالية أكثر من ذلك لو تعطّلت القاعدة."""
+    return _insert_quiet(TG_SIGNAL_MESSAGES, payload, "tg_record_signal_message", timeout=3)
+
+
+def tg_record_reaction(payload: dict) -> str:
+    """يسجّل تغيّر تفاعل المالك على رسالة. update_id فريد: إعادة التسليم لا تكرّر الصف."""
+    return _insert_quiet(TG_REACTIONS, payload, "tg_record_reaction")

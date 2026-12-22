@@ -5,6 +5,9 @@ load_dotenv()
 
 TELEGRAM_TOKEN   = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+# رقم حساب المالك في تيليجرام: البوت يسجّل تفاعلاته هو فقط (👍/👎) على رسائل الإشارات.
+# فارغ = لا يُسجَّل أي تفاعل. الرقم يظهر بأمر /myid.
+TELEGRAM_OWNER_ID = os.getenv("TELEGRAM_OWNER_ID", "").strip()
 
 # Alpaca — بيانات لحظية (مجاني مع حساب Paper Trading)
 # سجّل على: https://alpaca.markets
