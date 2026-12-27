@@ -45,7 +45,7 @@ import db
 import data_client as dc
 import entry_gate as eg
 import talaria as T
-from telegram_bot import send
+from telegram_bot import send, send_with_id
 
 ET                = pytz.timezone("America/New_York")
 POLL_SECONDS      = 20
@@ -809,7 +809,8 @@ def _send(now: pd.Timestamp, sym: str, scan: T.SessionScan, e: T.Event, bars: pd
     rr = abs(p.t1 - price) / risk if risk > 0 else 0.0
     lag = int((now - e.time).total_seconds())
     msg = format_signal(sym, scan, e, price, c, lag, now)
-    if not send(msg, config.TELEGRAM_TOKEN, config.TELEGRAM_CHAT_ID):
+    ok, ref = send_with_id(msg, config.TELEGRAM_TOKEN, config.TELEGRAM_CHAT_ID)
+    if not ok:
         return "send_failed", fields
 
     row = {
@@ -838,6 +839,7 @@ def _send(now: pd.Timestamp, sym: str, scan: T.SessionScan, e: T.Event, bars: pd
         send(f"⚠️ إشارة {sym} (الحالة {SETUP_NO[e.setup]} · {e.setup}) أُرسلت لكن لم تُحفظ في قاعدة البيانات.\n"
              f"لن يتابعها البوت ولن تدخل قياس العقد — تابعها يدوياً.",
              config.TELEGRAM_TOKEN, config.TELEGRAM_CHAT_ID)
+    _record_message(ref, sig_id, eid, sym, e.setup)
     fields.update({
         "signal_id": sig_id, "sent_at": _iso(now), "lag_sec": lag,
         "expiry": c["expiry"], "strike": _num(c["strike"], 2),
@@ -845,6 +847,21 @@ def _send(now: pd.Timestamp, sym: str, scan: T.SessionScan, e: T.Event, bars: pd
         "is_scalp": bool(c["is_scalp"]), "vix": _num(_vix(), 2) or None,
     })
     return None, fields
+
+
+def _record_message(ref: Optional[dict], sig_id: Optional[int], eid: int, sym: str, setup: str) -> None:
+    """يحفظ مرجع رسالة الإشارة في تيليجرام لربط تفاعل المالك بها (بطاقة المختبر 006).
+    بعد الإرسال والحفظ — أي فشل هنا يُطبع ويُتجاهل، ولا يغيّر شيئاً في الإشارة."""
+    if not ref:
+        return
+    try:
+        db.tg_record_signal_message({
+            "chat_id": ref["chat_id"], "message_id": ref["message_id"],
+            "tg_date": _iso(pd.Timestamp(ref["date"], unit="s", tz="UTC")),
+            "signal_id": sig_id, "event_id": eid, "symbol": sym, "setup": setup,
+        })
+    except Exception as exc:
+        print(f"  [talaria] مرجع رسالة {sym}: {exc}")
 
 
 # ─── الرسائل ──────────────────────────────────────────────────────────────────

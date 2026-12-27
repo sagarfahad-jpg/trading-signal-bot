@@ -1,4 +1,6 @@
 import requests
+from typing import Optional, Tuple
+
 from analyzer import SignalResult
 
 
@@ -172,7 +174,20 @@ def format_message(s: SignalResult) -> str:
     )
 
 
-def send(text: str, token: str, chat_id: str, retries: int = 3) -> bool:
+def _message_ref(r) -> Optional[dict]:
+    """مرجع الرسالة من رد تيليجرام: {chat_id, message_id, date}. أي خلل → None (لا يمس الإرسال)."""
+    try:
+        res = r.json().get("result") or {}
+        return {"chat_id": int(res["chat"]["id"]), "message_id": int(res["message_id"]),
+                "date": int(res["date"])}
+    except Exception:
+        return None
+
+
+def send_with_id(text: str, token: str, chat_id: str,
+                 retries: int = 3) -> Tuple[bool, Optional[dict]]:
+    """نفس send() حرفياً (نفس الطلب ونفس المحاولات)، ويُرجع معها مرجع الرسالة في تيليجرام
+    — يُستعمل لربط تفاعل المالك (👍/👎) بالإشارة. لا يغيّر نص الرسالة ولا وجهتها ولا توقيتها."""
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     for attempt in range(1, retries + 1):
         try:
@@ -182,16 +197,20 @@ def send(text: str, token: str, chat_id: str, retries: int = 3) -> bool:
                 timeout=10,
             )
             if r.status_code == 200:
-                return True
+                return True, _message_ref(r)
             print(f"  [telegram] HTTP {r.status_code}: {r.text[:120]}")
-            return False
+            return False, None
         except Exception as e:
             if attempt < retries:
                 import time
                 time.sleep(2)
             else:
                 print(f"  [telegram] فشل بعد {retries} محاولات: {e}")
-    return False
+    return False, None
+
+
+def send(text: str, token: str, chat_id: str, retries: int = 3) -> bool:
+    return send_with_id(text, token, chat_id, retries)[0]
 
 
 def send_photo(image_bytes: bytes, caption: str, token: str, chat_id: str) -> bool:
