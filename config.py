@@ -56,3 +56,9 @@ OPEN_CARDS = os.getenv("OPEN_CARDS", "1")
 # مقاس على بيانات المختبر 2026-12-21: 4,970 رمز-جلسة (10 رموز، 2024-12-20 → 2026-12-16) — p95 = 0.0575
 # (الوسيط 0.0096، p99 0.100). المختبر: research/checks/prc_delta.py و prc_delta.json.
 OPEN_CARDS_DELTA = 0.0575
+
+# درجات الأخبار + تنبيه (news_tiers.py، PR-D) — معلومات فقط فوق بطاقة 09:15.
+# NEWS_TIERS=0 في Railway يرجّع بطاقة PR-C حرف بحرف (بلا درجات ولا أرباح ولا أخبار الأسبوع ولا تنبيه).
+# أرباح الرموز من Finnhub: FINNHUB_API_KEY في Railway (مفتاح مجاني، استخدام شخصي). بدونه سطر الأرباح يقول «تأكد بنفسك».
+NEWS_TIERS = os.getenv("NEWS_TIERS", "1")
+FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "")
