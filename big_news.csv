@@ -1,0 +1,35 @@
+# Big scheduled releases for the pre-open card (FOMC · NFP · CPI). Times ET. Refreshed once a year by PR.
+# valid_through=2027-12-31 — after this date the card says the list needs a refresh.
+date,event,ref,time_et,source
+2027-01-08,NFP,2026-12,08:30,bls_schedule_via_search_2026-12-21
+2027-01-13,CPI,2026-12,08:30,bls_schedule_via_search_2026-12-21
+2027-01-27,FOMC,decision,14:00,federalreserve.gov_fomccalendars_2026-12-21
+2027-02-05,NFP,2027-01,08:30,bls_schedule_via_search_2026-12-21
+2027-02-11,CPI,2027-01,08:30,bls_schedule_via_search_2026-12-21
+2027-03-05,NFP,2027-02,08:30,bls_schedule_via_search_2026-12-21
+2027-03-10,CPI,2027-02,08:30,bls_schedule_via_search_2026-12-21
+2027-03-17,FOMC,decision+SEP,14:00,federalreserve.gov_fomccalendars_2026-12-21
+2027-04-02,NFP,2027-03,08:30,bls_schedule_via_search_2026-12-21
+2027-04-13,CPI,2027-03,08:30,bls_schedule_via_search_2026-12-21
+2027-04-28,FOMC,decision,14:00,federalreserve.gov_fomccalendars_2026-12-21
+2027-05-07,NFP,2027-04,08:30,bls_schedule_via_search_2026-12-21
+2027-05-12,CPI,2027-04,08:30,bls_schedule_via_search_2026-12-21
+2027-06-04,NFP,2027-05,08:30,bls_schedule_via_search_2026-12-21
+2027-06-09,FOMC,decision+SEP,14:00,federalreserve.gov_fomccalendars_2026-12-21
+2027-06-10,CPI,2027-05,08:30,bls_schedule_via_search_2026-12-21
+2027-07-02,NFP,2027-06,08:30,bls_schedule_via_search_2026-12-21
+2027-07-14,CPI,2027-06,08:30,bls_schedule_via_search_2026-12-21
+2027-07-28,FOMC,decision,14:00,federalreserve.gov_fomccalendars_2026-12-21
+2027-08-06,NFP,2027-07,08:30,bls_schedule_via_search_2026-12-21
+2027-08-11,CPI,2027-07,08:30,bls_schedule_via_search_2026-12-21
+2027-09-03,NFP,2027-08,08:30,bls_schedule_via_search_2026-12-21
+2027-09-14,CPI,2027-08,08:30,bls_schedule_via_search_2026-12-21
+2027-09-15,FOMC,decision+SEP,14:00,federalreserve.gov_fomccalendars_2026-12-21
+2027-10-08,NFP,2027-09,08:30,bls_schedule_via_search_2026-12-21
+2027-10-14,CPI,2027-09,08:30,bls_schedule_via_search_2026-12-21
+2027-10-27,FOMC,strategy meeting,14:00,federalreserve.gov_fomccalendars_2026-12-21
+2027-11-05,NFP,2027-10,08:30,bls_schedule_via_search_2026-12-21
+2027-11-10,CPI,2027-10,08:30,bls_schedule_via_search_2026-12-21
+2027-11-17,FOMC,decision+SEP,14:00,federalreserve.gov_fomccalendars_2026-12-21
+2027-12-03,NFP,2027-11,08:30,bls_schedule_via_search_2026-12-21
+2027-12-10,CPI,2027-11,08:30,bls_schedule_via_search_2026-12-21
