@@ -35,8 +35,15 @@ def test_calendar_rows_valid(cal):
         assert T.is_session_day(d), d
         for e in evs:
             n += 1
-            assert e["tier"] in NT.TIERS and e["event"] in NT.NAMES, e
-            assert len(e["time_et"]) == 5 and e["time_et"][2] == ":" and e["source"], e
+            assert e["source"] and e["event"] in NT.NAMES, e
+            if e["tier"] == "prc_only":                                  # سطر PR-C بس
+                assert e["event"] in oc.PRC_EVENTS, e
+                continue
+            assert e["tier"] in NT.TIERS, e
+            if e["event"] == "FOMC_STRATEGY":
+                assert e["time_et"] == "" and e["tier"] == "medium", e       # بلا قرار: بلا وقت ولا تنبيه
+            else:
+                assert len(e["time_et"]) == 5 and e["time_et"][2] == ":", e
     assert n == 131
 
 
@@ -47,7 +54,8 @@ def test_tier_assignment(cal):
         for e in evs:
             by.setdefault(e["tier"], set()).add(e["event"])
     assert by["big"] == {"FOMC", "FOMC_PRESS", "CPI", "NFP", "PCE"}
-    assert by["medium"] == {"FOMC_MINUTES", "PPI", "RETAIL", "ISM_MFG", "ISM_SVC", "GDP", "JOLTS"}
+    assert by["medium"] == {"FOMC_MINUTES", "FOMC_STRATEGY", "PPI", "RETAIL", "ISM_MFG", "ISM_SVC", "GDP", "JOLTS"}
+    assert by["prc_only"] == {"FOMC"}
     assert [e["event"] for e in rows[D(2027, 2, 17)]] == ["RETAIL", "FOMC_MINUTES"]   # المحضر الجاي
 
 
@@ -116,7 +124,21 @@ def test_day_line_big_and_medium(cal):
     assert NT.day_line(D(2027, 6, 9), *cal).splitlines()[1] == (
         "🔴 كبيرة: PCE (تضخم الإنفاق) 15:30 (08:30 نيويورك) · قرار الفيدرالي + التوقعات 21:00 (14:00 نيويورك)"
         " · مؤتمر رئيس الفيدرالي 21:30 (14:30 نيويورك)")
-    assert "(اجتماع استراتيجية)" in NT.day_line(D(2027, 10, 27), *cal)
+
+
+def test_oct27_strategy_meeting_no_decision(cal):
+    """الفيدرالي (2026-11-12): اجتماع 26–27 أكتوبر 2027 للاستراتيجية، بلا إعلان قرار ولا مؤتمر."""
+    line = NT.day_line(D(2027, 10, 27), *cal)
+    assert line == "📅 أخبار اليوم:\n🟡 متوسطة: اجتماع الفيدرالي للاستراتيجية — بلا قرار"
+    assert "قرار الفيدرالي" not in line and "مؤتمر" not in line
+    assert NT.alert_plan(D(2027, 10, 27), cal[0]) == []
+    assert NT.week_section(D(2027, 10, 25), *cal, ok([])).splitlines()[1:3] == [
+        "الأربعاء 10-27: 🟡 اجتماع الفيدرالي للاستراتيجية — بلا قرار",
+        "الخميس 10-28: 🟡 GDP (الناتج المحلي) 15:30 (08:30 نيويورك)"]
+    # بطاقة PR-C (NEWS_TIERS=0) زي ما هي
+    assert oc.news_line(D(2027, 10, 27), *oc.load_calendar()) == "📅 اليوم: FOMC 14:00 ET (21:00 الرياض) — اجتماع استراتيجية"   # صيفي لين 7 نوفمبر
+    # محضره ينزل حسب القاعدة يوم قرار نوفمبر: مو أكيد
+    assert "🟡 متوسطة: محضر الفيدرالي (مو أكيد) 22:00 (14:00 نيويورك)" in NT.day_line(D(2027, 11, 17), *cal)
 
 
 def test_day_line_empty_and_expired(cal):
@@ -124,50 +146,25 @@ def test_day_line_empty_and_expired(cal):
     assert NT.day_line(D(2028, 1, 3), *cal) == "📅 قائمة الأخبار منتهية — تحتاج تحديث"
 
 
-# ─── الأرباح: الرد والفشل ─────────────────────────────────────────────────────
-
-def payload(frm, to, ours=(), filler=True):
-    """السوق كله: شركة وهمية لكل يوم جلسة، ورموزنا فوقها."""
-    items, d = [], frm
-    while filler and d <= to:
-        if T.is_session_day(d):
-            items.append({"symbol": f"Z{d:%m%d}", "date": d.isoformat(), "hour": "amc", "year": 2026, "quarter": 4})
-        d += dt.timedelta(days=1)
-    items += [{"symbol": s, "date": dd, "hour": h, "epsEstimate": 1.2} for s, dd, h in ours]
-    return {"earningsCalendar": items}
-
+# ─── الأرباح: الطلبات والفشل ─────────────────────────────────────────────────
 
 FRM, TO = D(2027, 1, 19), D(2027, 1, 22)
 
 
-def test_parse_ok_filters_our_symbols():
-    e = E.parse(payload(FRM, TO, [("AAA", "2027-01-19", "amc"), ("bbb", "2027-01-20", "bmo"),
-                                   ("CCC", "2027-01-21", "bmo"), ("AAA", "2027-01-22", "xyz"),
-                                   ("AAA", "2027-02-10", "bmo")]), FRM, TO, ["AAA", "BBB"])
-    assert e.ok and e.rows == [(D(2027, 1, 19), "AAA", "amc"), (D(2027, 1, 20), "BBB", "bmo"),
-                               (D(2027, 1, 22), "AAA", "")]          # وقت ما نعرفه = ما انعلن · برا المدى يطلع
+def market(frm, to, ours=()):
+    """السوق كله: شركة وهمية لكل يوم جلسة، ورموزنا فوقها → {يوم: [عناصر]}."""
+    out, d = {}, frm
+    while d <= to:
+        if T.is_session_day(d):
+            out[d] = [{"symbol": f"Z{d:%m%d}", "date": d.isoformat(), "hour": "amc", "year": 2026, "quarter": 4}]
+        d += dt.timedelta(days=1)
+    for s, dd, h in ours:
+        out.setdefault(D.fromisoformat(dd), []).append({"symbol": s, "date": dd, "hour": h, "epsEstimate": 1.2})
+    return out
 
 
-@pytest.mark.parametrize("bad", [
-    {"earningsCalendar": []},                                        # فاضية للسوق كله
-    {},                                                              # شكل ما نعرفه
-    {"earningsCalendar": {"a": 1}},
-    {"earningsCalendar": ["AAA"]},
-    {"earningsCalendar": [{"symbol": "AAA"}]},                       # بلا تاريخ
-    {"earningsCalendar": [{"symbol": "AAA", "date": "soon"}]},
-    [],
-    None,
-])
-def test_parse_unknown_or_empty_is_failure(bad):
-    assert E.parse(bad, FRM, TO, ["AAA"]).status == "failed"
-
-
-def test_parse_session_day_without_market_rows_is_failure():
-    p = payload(FRM, TO)
-    p["earningsCalendar"] = [i for i in p["earningsCalendar"] if i["date"] != "2027-01-21"]
-    assert E.parse(p, FRM, TO, ["AAA"]).status == "failed"
-    # عطلة MLK والويكند داخل المدى ما تحتاج صفوف
-    assert E.parse(payload(D(2027, 1, 15), D(2027, 1, 19)), D(2027, 1, 15), D(2027, 1, 19), ["AAA"]).ok
+def payload(frm, to, ours=()):
+    return {"earningsCalendar": [i for items in market(frm, to, ours).values() for i in items]}
 
 
 class Resp:
@@ -180,32 +177,94 @@ class Resp:
         return self.body
 
 
-def test_fetch_key_in_header_not_url():
-    seen = {}
+class Finnhub:
+    """Finnhub وهمي: طلب اليوم يرجّع قائمة اليوم (ممكن تنقص)، وطلب الرمز يرجّع عناصره في المدى."""
 
-    def get(url, params=None, headers=None, timeout=None):
-        seen.update(url=url, params=params, headers=headers, timeout=timeout)
-        return Resp(200, payload(FRM, TO, [("AAA", "2027-01-19", "bmo")]))
-    e = E.fetch(FRM, TO, ["AAA"], key="k-123", get=get)
-    assert e.ok and e.rows == [(FRM, "AAA", "bmo")]
-    assert seen["url"] == "https://finnhub.io/api/v1/calendar/earnings"
-    assert seen["params"] == {"from": "2027-01-19", "to": "2027-01-22"}
-    assert seen["headers"] == {"X-Finnhub-Token": "k-123"} and seen["timeout"] == E.TIMEOUT
+    def __init__(self, days, sym_extra=(), day_cut=None, fail=None):
+        self.days, self.sym_extra, self.day_cut, self.fail = days, list(sym_extra), day_cut or {}, fail or {}
+        self.calls = []
+
+    def __call__(self, url, params=None, headers=None, timeout=None):
+        self.calls.append(dict(url=url, params=dict(params), headers=headers, timeout=timeout))
+        frm, to = D.fromisoformat(params["from"]), D.fromisoformat(params["to"])
+        key = params.get("symbol") or frm
+        if key in self.fail:
+            return self.fail[key]
+        if "symbol" in params:
+            items = [i for d, its in self.days.items() if frm <= d <= to for i in its if i["symbol"] == params["symbol"]]
+            items += [i for i in self.sym_extra if i["symbol"] == params["symbol"]]
+        else:
+            items = [i for i in self.days.get(frm, []) if i["symbol"] not in self.day_cut.get(frm, ())]
+        return Resp(200, {"earningsCalendar": items})
 
 
-def test_fetch_no_key_makes_no_request():
-    assert E.fetch(FRM, TO, ["AAA"], key="", get=lambda *a, **k: pytest.fail("طلب بلا مفتاح")).status == "no_key"
+def test_fetch_per_day_and_per_symbol(capsys):
+    fh = Finnhub(market(FRM, TO, [("AAA", "2027-01-19", "amc"), ("bbb", "2027-01-20", "bmo"),
+                                  ("CCC", "2027-01-21", "bmo"), ("AAA", "2027-01-22", "xyz")]))
+    e = E.fetch(FRM, TO, ["AAA", "BBB"], key="k-123", get=fh)
+    assert e.ok and e.rows == [(D(2027, 1, 19), "AAA", "amc"), (D(2027, 1, 20), "BBB", "bmo"),
+                               (D(2027, 1, 22), "AAA", "")]          # وقت ما نعرفه = ما انعلن
+    got = sorted((c["params"].get("symbol", ""), c["params"]["from"], c["params"]["to"]) for c in fh.calls)
+    assert got == [("", "2027-01-19", "2027-01-19"), ("", "2027-01-20", "2027-01-20"),
+                   ("", "2027-01-21", "2027-01-21"), ("", "2027-01-22", "2027-01-22"),
+                   ("AAA", "2027-01-19", "2027-01-22"), ("BBB", "2027-01-19", "2027-01-22")]
+    assert all(c["url"] == "https://finnhub.io/api/v1/calendar/earnings" and c["timeout"] == E.TIMEOUT
+               and c["headers"] == {"X-Finnhub-Token": "k-123"} and "token" not in c["params"] for c in fh.calls)
+    assert e.per_day == {D(2027, 1, 19): 2, D(2027, 1, 20): 2, D(2027, 1, 21): 2, D(2027, 1, 22): 2}
+    assert "السوق 01-19:2 01-20:2 01-21:2 01-22:2 · رموزنا 3" in capsys.readouterr().out   # عدد الشركات لكل يوم
 
 
-@pytest.mark.parametrize("get", [
-    lambda *a, **k: Resp(429, {}),
-    lambda *a, **k: Resp(403, {"error": "You don't have access to this resource."}),
-    lambda *a, **k: Resp(200, bad_json=True),
-    lambda *a, **k: (_ for _ in ()).throw(TimeoutError("read timeout")),
+def test_cut_day_list_still_finds_symbol():
+    """لو انقصّت قائمة اليوم وطاح منها رمزنا، طلب الرمز يلقاه — ما تقول البطاقة «ما فيه» بالغلط."""
+    fh = Finnhub(market(FRM, TO, [("AAA", "2027-01-20", "amc")]), day_cut={D(2027, 1, 20): {"AAA"}})
+    e = E.fetch(FRM, TO, ["AAA"], key="k", get=fh)
+    assert e.ok and e.rows == [(D(2027, 1, 20), "AAA", "amc")]
+
+
+def test_known_hour_beats_unannounced():
+    fh = Finnhub(market(FRM, TO, [("AAA", "2027-01-20", "")]),
+                 sym_extra=[{"symbol": "AAA", "date": "2027-01-20", "hour": "bmo"}])
+    assert E.fetch(FRM, TO, ["AAA"], key="k", get=fh).rows == [(D(2027, 1, 20), "AAA", "bmo")]
+
+
+def test_holidays_in_range_not_requested():
+    """الجمعة 15 → الثلاثاء 19 (الويكند وعطلة MLK): طلب يوم للجلسات بس."""
+    fh = Finnhub(market(D(2027, 1, 15), D(2027, 1, 19)))
+    assert E.fetch(D(2027, 1, 15), D(2027, 1, 19), ["AAA"], key="k", get=fh).ok
+    assert sorted(c["params"]["from"] for c in fh.calls if "symbol" not in c["params"]) == ["2027-01-15", "2027-01-19"]
+
+
+def test_empty_market_day_is_failure(capsys):
+    days = market(FRM, TO, [("AAA", "2027-01-19", "amc")])
+    days[D(2027, 1, 21)] = []
+    e = E.fetch(FRM, TO, ["AAA"], key="k", get=Finnhub(days))
+    assert e.status == "failed" and e.rows == []
+    assert "01-21:0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", [
+    Resp(200, {}), Resp(200, {"earningsCalendar": {"a": 1}}), Resp(200, {"earningsCalendar": ["AAA"]}),
+    Resp(200, {"earningsCalendar": [{"symbol": "AAA"}]}), Resp(200, {"earningsCalendar": [{"symbol": "AAA", "date": "soon"}]}),
+    Resp(200, []), Resp(200, None), Resp(200, bad_json=True),
+    Resp(429, {}), Resp(403, {"error": "You don't have access to this resource."}),
 ])
-def test_fetch_failures(get, capsys):
+@pytest.mark.parametrize("where", [D(2027, 1, 20), "AAA"])
+def test_any_bad_reply_is_failure(bad, where):
+    e = E.fetch(FRM, TO, ["AAA"], key="k", get=Finnhub(market(FRM, TO), fail={where: bad}))
+    assert e.status == "failed" and e.rows == []
+
+
+def test_network_error_is_failure_and_key_not_logged(capsys):
+    def get(*a, **k):
+        raise TimeoutError("read timeout")
     assert E.fetch(FRM, TO, ["AAA"], key="secret-k", get=get).status == "failed"
-    assert "secret-k" not in capsys.readouterr().out                # المفتاح ما يطلع في السجل
+    out = capsys.readouterr().out
+    assert "TimeoutError" in out and "secret-k" not in out
+
+
+def test_fetch_no_key_makes_no_request_and_logs(capsys):
+    assert E.fetch(FRM, TO, ["AAA"], key="", get=lambda *a, **k: pytest.fail("طلب بلا مفتاح")).status == "no_key"
+    assert "[earnings] FINNHUB_API_KEY مو محطوط" in capsys.readouterr().out
 
 
 # ─── الأرباح: النص ────────────────────────────────────────────────────────────
@@ -344,9 +403,9 @@ def earn_calls(monkeypatch):
 
     def fake(frm, to, syms, key=None, get=None):
         calls.append((frm, to, list(syms)))
-        body = payload(frm, to, [("AAA", "2027-01-19", "amc"), ("BBB", "2027-01-20", "bmo"),
-                                 ("AAA", "2027-01-27", "amc")])
-        return real(frm, to, syms, key="test-key", get=lambda *a, **k: Resp(200, body))
+        fh = Finnhub(market(frm, to, [("AAA", "2027-01-19", "amc"), ("BBB", "2027-01-20", "bmo"),
+                                      ("AAA", "2027-01-27", "amc")]))
+        return real(frm, to, syms, key="test-key", get=fh)
     monkeypatch.setattr(E, "fetch", fake)
     monkeypatch.setattr(config, "NEWS_TIERS", "1")
     return calls

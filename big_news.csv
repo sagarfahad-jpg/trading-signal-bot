@@ -1,6 +1,8 @@
 # Scheduled releases for the pre-open card (PR-C: FOMC · NFP · CPI; PR-D adds tiers). Times ET. Refreshed once a year by PR.
 # tier: big = FOMC decision, FOMC_PRESS (chair press conference), CPI, NFP, PCE · medium = FOMC_MINUTES, PPI, RETAIL, ISM_MFG, ISM_SVC, GDP, JOLTS.
 # NEWS_TIERS=0 reads only event FOMC/NFP/CPI → the PR-C line, unchanged. FOMC_MINUTES dates follow the Fed rule (3 weeks after each decision).
+# tier prc_only = PR-C line only: the Oct 26-27 2027 meeting has no policy decision (Fed, 2026-11-12, monetary20261112a), so the tiers show
+# FOMC_STRATEGY (medium, no time, no alert) and no press conference. Minutes of that meeting land on the Nov 17 decision day by the rule: unconfirmed.
 # Not yet published at the source on 2027-01-01 (not listed): PCE for Nov 2027 (BEA: to be announced), RETAIL for Dec 2027, JOLTS for Nov 2027.
 # valid_through=2027-12-31 — after this date the card says the list needs a refresh.
 date,event,ref,time_et,source,tier
@@ -110,8 +112,8 @@ date,event,ref,time_et,source,tier
 2027-10-14,CPI,2027-09,08:30,bls_schedule_via_search_2026-12-21,big
 2027-10-15,PPI,2027-09,08:30,bls_schedule_via_search_2027-01-01,medium
 2027-10-15,RETAIL,2027-09,08:30,census_retail_release_schedule_via_search_2027-01-01,medium
-2027-10-27,FOMC,strategy meeting,14:00,federalreserve.gov_fomccalendars_2026-12-21,big
-2027-10-27,FOMC_PRESS,press conference,14:30,federalreserve.gov_fomccalendars_2027-01-01_presser_after_each_meeting,big
+2027-10-27,FOMC,strategy meeting,14:00,federalreserve.gov_fomccalendars_2026-12-21,prc_only
+2027-10-27,FOMC_STRATEGY,strategy meeting - no policy decision,,federalreserve.gov_monetary20261112a,medium
 2027-10-28,GDP,2027Q3 advance,08:30,bea.gov_news_schedule_2027-01-01,medium
 2027-11-01,ISM_MFG,2027-10,10:00,ismworld.org_rob_report_calendar_via_search_2027-01-01,medium
 2027-11-02,JOLTS,2027-09,10:00,bls_schedule_via_search_2027-01-01,medium
@@ -122,7 +124,7 @@ date,event,ref,time_et,source,tier
 2027-11-12,PPI,2027-10,08:30,bls_schedule_via_search_2027-01-01,medium
 2027-11-16,RETAIL,2027-10,08:30,census_retail_release_schedule_via_search_2027-01-01,medium
 2027-11-17,FOMC,decision+SEP,14:00,federalreserve.gov_fomccalendars_2026-12-21,big
-2027-11-17,FOMC_MINUTES,minutes of 2027-10-27,14:00,federalreserve.gov_rule_3_weeks_after_decision_2027-01-01,medium
+2027-11-17,FOMC_MINUTES,minutes of 2027-10-27 (unconfirmed),14:00,federalreserve.gov_rule_3_weeks_after_decision_2027-01-01,medium
 2027-11-17,FOMC_PRESS,press conference,14:30,federalreserve.gov_fomccalendars_2027-01-01_presser_after_each_meeting,big
 2027-11-24,GDP,2027Q3 second,08:30,bea.gov_news_schedule_2027-01-01,medium
 2027-12-01,PCE,2027-10,08:30,bea.gov_news_schedule_2027-01-01,big
