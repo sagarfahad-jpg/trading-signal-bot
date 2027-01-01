@@ -30,6 +30,10 @@
 «ما انفحص» في كل أسبوع، وأسابيع S3 و S4 «ما انفحص» مثل ما هي.
 سطر المنهج اليومي للفجوة الصغيرة (OUT_FILL): T1 و T2 «ما تجذب السعر (#26)» — البطاقة 011 ساقطة، والمستويات
 تبقى معروضة كمعلومة. سطور أنواع اليوم الثانية بلا تغيير.
+
+PR-D (news_tiers.py + earnings.py): سطر الأخبار بدرجتين (🔴 كبيرة · 🟡 متوسطة)، أرباح الرموز (Finnhub) بثلاث
+مجموعات، «📆 أخبار الأسبوع» تحت العنوان في أول جلسة من الأسبوع، وتنبيه قبل 10 دقايق من الخبر الكبير اللي
+ينزل والسوق مفتوح. الأرباح تنسحب وقت التجهيز (09:10) بنفس المهلة الصلبة. NEWS_TIERS=0 → بطاقة PR-C حرف بحرف.
 """
 
 from __future__ import annotations
@@ -52,6 +56,7 @@ import pytz
 import config
 import data_client as dc
 import news_sentiment as NS
+import news_tiers as NT
 import talaria as T
 from telegram_bot import send
 
@@ -84,6 +89,7 @@ CTX_SESSIONS   = 5
 HEAD_MAX       = 110
 MSG_MAX        = 3800           # حد تيليجرام 4096
 CAL_FILE       = os.path.join(os.path.dirname(os.path.abspath(__file__)), "big_news.csv")
+PRC_EVENTS     = ("FOMC", "NFP", "CPI")   # صفوف PR-C: سطرها يبقى زي ما هو (NEWS_TIERS=0)
 
 
 def delta() -> float:
@@ -99,8 +105,9 @@ def enabled() -> bool:
 
 # ─── التقويم ──────────────────────────────────────────────────────────────────
 
-def load_calendar(path: str = CAL_FILE) -> Tuple[Dict[dt.date, List[dict]], Optional[dt.date]]:
-    """big_news.csv: date,event,ref,time_et,source · سطر تعليق valid_through=YYYY-MM-DD."""
+def load_calendar(path: str = CAL_FILE, legacy: bool = True) -> Tuple[Dict[dt.date, List[dict]], Optional[dt.date]]:
+    """big_news.csv: date,event,ref,time_et,source,tier · سطر تعليق valid_through=YYYY-MM-DD.
+    legacy=True (سطر PR-C): صفوف FOMC و NFP و CPI بس. legacy=False: كل الصفوف (درجات PR-D)."""
     rows: Dict[dt.date, List[dict]] = {}
     valid: Optional[dt.date] = None
     try:
@@ -118,7 +125,9 @@ def load_calendar(path: str = CAL_FILE) -> Tuple[Dict[dt.date, List[dict]], Opti
             d = dt.date.fromisoformat(r["date"].strip())
         except Exception:
             continue
-        rows.setdefault(d, []).append({k: (v or "").strip() for k, v in r.items()})
+        if legacy and (r.get("event") or "").strip() not in PRC_EVENTS:
+            continue
+        rows.setdefault(d, []).append({k: (v or "").strip() for k, v in r.items() if k is not None})
     return rows, valid
 
 
@@ -380,6 +389,9 @@ class DayState:
     pre: Dict[str, dict] = field(default_factory=dict)
     post: Dict[str, dict] = field(default_factory=dict)
     retry_at: float = 0.0          # التجهيز فشل: محاولة بعد دقيقة (بلا ضغط على المصدر)
+    earn: Optional[object] = None  # PR-D: earnings.Earnings (وقت التجهيز)
+    alerts: Optional[list] = None  # PR-D: خطة تنبيهات اليوم (تنحسب مرة)
+    alerts_done: set = field(default_factory=set)
 
 
 def next_step(st: DayState, now: pd.Timestamp) -> Optional[str]:
@@ -458,6 +470,9 @@ def prepare(st: DayState, now: pd.Timestamp, syms: List[str]) -> None:
             b = week_base(prev, day)
             if b is not None:
                 st.week[s] = b
+    if NT.enabled():
+        frm, to = NT.earnings_range(day, st.first_week)
+        st.earn = _net("earnings", NT.E.fetch, frm, to, st.syms) or NT.E.Earnings("failed", frm=frm, to=to)
     st.prepared = True
     print(f"  [open_cards] prep {day}: {len(st.prev)}/{len(st.syms)} رمز · "
           f"SIP {sum(1 for f in st.feed.values() if f == 'sip')} · أسبوع {len(st.week)}"
@@ -551,7 +566,8 @@ def _head_lines(st: DayState, s: str) -> List[str]:
     return lines
 
 
-def build_pre_card(st: DayState, prices: Dict[str, Tuple[float, str]], news: str) -> Tuple[str, List[str], str]:
+def build_pre_card(st: DayState, prices: Dict[str, Tuple[float, str]], news: str,
+                   top: str = "") -> Tuple[str, List[str], str]:
     rows = []
     for s in st.syms:
         p = prices.get(s)
@@ -580,8 +596,8 @@ def build_pre_card(st: DayState, prices: Dict[str, Tuple[float, str]], news: str
         lines += _head_lines(st, s)
         blocks.append("\n".join(lines))
     now_txt = f"{st.day.isoformat()} · 09:15 ET ({_riyadh(st.day, '09:15')} الرياض)"
-    header = (f"🌅 تقدير قبل الافتتاح — {now_txt}\n"
-              f"القراءة من سعر ما قبل الافتتاح وتتغيّر عند 9:30\n{news}")
+    header = (f"🌅 تقدير قبل الافتتاح — {now_txt}\n" + (f"\n{top}\n\n" if top else "")
+              + f"القراءة من سعر ما قبل الافتتاح وتتغيّر عند 9:30\n{news}")
     r = st.rating
     if r is None or not r.ok:
         footer = NS.FAILED_LINE
@@ -690,8 +706,13 @@ def do_pre(st: DayState, now: pd.Timestamp) -> None:
         except Exception as e:
             print(f"  [open_cards] news: {e}")
         st.rating = NS.Result(False, "late")
-    cal, valid = load_calendar()
-    header, blocks, footer = build_pre_card(st, _pre_price(st, now), news_line(st.day, cal, valid))
+    if NT.enabled():
+        cal, valid = load_calendar(legacy=False)
+        top, news = NT.pre_sections(st.day, cal, valid, st.earn, st.first_week)
+    else:
+        cal, valid = load_calendar()
+        top, news = "", news_line(st.day, cal, valid)
+    header, blocks, footer = build_pre_card(st, _pre_price(st, now), news, top)
     msgs = chunks(header, blocks, footer)
     print("  [open_cards] pre card:\n" + "\n---\n".join(msgs))
     print("  [open_cards] pre readings " + json.dumps(
@@ -783,7 +804,26 @@ def tick(now: Optional[pd.Timestamp] = None, syms_fn=None) -> Optional[str]:
         do_post(_state, now)
     elif step == "fix":
         do_fix(_state, now)
+    elif NT.enabled():
+        return do_alert(_state, now)
     return step
+
+
+def do_alert(st: DayState, now: pd.Timestamp) -> Optional[str]:
+    """PR-D: تنبيه الخبر الكبير اللي ينزل والسوق مفتوح — مرة وحدة، قبل الخبر بس."""
+    if not T.is_session_day(st.day):
+        return None
+    if st.alerts is None:
+        cal, _ = load_calendar(legacy=False)
+        st.alerts = NT.alert_plan(st.day, cal)
+    due = NT.due_alert(st.day, st.alerts, st.alerts_done, now)
+    if due is None:
+        return None
+    key, text = due
+    st.alerts_done.add(key)
+    print(f"  [open_cards] alert {st.day}:\n{text}")
+    _send_all([text])
+    return "alert"
 
 
 def _loop() -> None:
